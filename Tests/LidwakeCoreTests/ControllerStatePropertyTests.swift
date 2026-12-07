@@ -38,9 +38,10 @@ extension LidwakeTests {
             let settle: TimeInterval = 3
             func newController() -> (controller: Controller, assertion: FakeAssertion) {
                 let assertion = FakeAssertion()
+                // Save each change so this model can focus on ownership and corruption recovery.
                 let controller = Controller(
                     provider: inputs, sleep: sensor, assertion: assertion, store: store,
-                    probe: FakeProcessProbe(), settle: settle)
+                    probe: FakeProcessProbe(), settle: settle, heartbeat: 0)
                 return (controller, assertion)
             }
 

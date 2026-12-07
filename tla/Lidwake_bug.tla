@@ -17,6 +17,8 @@
 (*   "corruptAsUnowned"  unreadable journal loaded as    *)
 (*                       Journal() (rule before rev. 5)  -> NoOrphanHold,   *)
 (*                                                   EventuallyNoUnwantedHold *)
+(*   "noHeartbeat"       revision 5 rule: every tick     *)
+(*                       saves lastActive  -> HeartbeatNeverLags holds      *)
 (* check.sh generates one cfg per bug; Lidwake_bug.cfg is the first one.  *)
 (***************************************************************************)
 EXTENDS Lidwake

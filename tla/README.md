@@ -163,3 +163,21 @@ All 34 runs give the expected result (exit 0, 35 s): 7 base, 10 mutations, 6 lim
 | `corrupt-limitation-pending/NoOrphanHold` | violated (limitation) | 84448 | 22 |
 
 Not modelled: the wall clock (`Decision` is pure; rule 0 is checked by property tests), `journal.json.tmp-*` files (one writer under the instance lock; checked by a crash-then-restart test), and two agents with different state directories (not supported, SPEC §9).
+
+## Revision 6: journal heartbeat (2026-12-07)
+
+SPEC 8 lets an active tick skip a save that changes only `lastActive` while the saved value is less than 150 s old. The model has no wall clock, so `HeartbeatSkip` lets the agent skip such a save on any active tick (`hold /\ memS = S`) when the readable journal already has the in-memory `owned` and `pending`, without a bound on how many saves it skips. That over-approximates the 150 s bound: every property that holds here also holds for the bounded lag. The cost of the lag is a shorter settle window after a crash, which no property constrains.
+
+New witness `HeartbeatNeverLags` (`pc = "idle" => jSettle = memS`): violated with the heartbeat (the skip is reachable), held by mutant `noHeartbeat` (the revision 5 rule).
+
+## Results, revision 6 (TLC 2026.09.23, `FULL_SUITE_OK=1 ./check.sh`, 2026-12-07)
+
+All 36 runs give the expected result (exit 0). Base group: 531200 states generated, 102600 distinct, depth 54. `heartbeat-bug-noHeartbeat` reproduces the revision 5 base exactly (427000 generated, 82920 distinct). Every safety and liveness property of the base, limitation and corrupt groups gives the same verdict as in revision 5, and every mutation is still caught.
+
+| Run | Expected | Got | States (distinct) | Depth |
+|---|---|---|---|---|
+| base (7 runs) | pass | pass | 102600 | 54–55 |
+| limitation (6 runs) | 4 pass, 2 fail | same | 216096 | 55–56 |
+| corrupt (11 runs) | as revision 5 | same | 262944 (full runs) | 57 |
+| heartbeat-reach/HeartbeatNeverLags | fail | fail | 651 | 10 |
+| heartbeat-bug-noHeartbeat/HeartbeatNeverLags | pass | pass | 82920 | 50 |

@@ -1,6 +1,29 @@
 import Darwin
 import Foundation
 
+/// One open task output file: the fd `fd` of the process `pid` that started at `startTime`
+/// (the clock of `ProcessIdentity.startTime`).
+public struct TaskHolder: Equatable, Sendable {
+  public var pid: Int32
+  public var startTime: UInt64
+  public var fd: Int32
+
+  public init(pid: Int32, startTime: UInt64, fd: Int32) {
+    self.pid = pid
+    self.startTime = startTime
+    self.fd = fd
+  }
+}
+
+public protocol HolderScanner: Sendable {
+  /// Full scan; the first matching (process, fd).
+  func findHolder() -> TaskHolder?
+  /// O(1) re-check of one (process, fd).
+  func holds(_ holder: TaskHolder) -> Bool
+}
+
+extension TaskFileScanner: HolderScanner {}
+
 /// Finds open Claude Code background-task output files (`<root>/**/tasks/<id>.output`)
 /// among the current user's processes.
 public struct TaskFileScanner: Sendable {
@@ -12,15 +35,34 @@ public struct TaskFileScanner: Sendable {
   }
 
   public func hasOpenTaskOutput() -> Bool {
-    // Vnode paths are canonical, so compare against the canonical root plus "/".
-    let rootPrefix = Array((Self.canonicalPath(root) + "/").utf8)
+    findHolder() != nil
+  }
+
+  public func findHolder() -> TaskHolder? {
+    let rootPrefix = canonicalRootPrefix()
     for pid in Self.currentUserPIDs() where pid > 0 {
       for fd in Self.vnodeFDs(of: pid)
       where Self.hasTaskOutputOpen(pid: pid, fd: fd, rootPrefix: rootPrefix) {
-        return true
+        // A process that exited since its fd was read is no holder.
+        guard let identity = ProcessIdentity(running: pid) else { break }
+        return TaskHolder(pid: pid, startTime: identity.startTime, fd: fd)
       }
     }
-    return false
+    return nil
+  }
+
+  /// The start time is checked first, so a reused pid never reaches the fd check.
+  public func holds(_ holder: TaskHolder) -> Bool {
+    guard ProcessIdentity(running: holder.pid)?.startTime == holder.startTime else {
+      return false
+    }
+    return Self.hasTaskOutputOpen(
+      pid: holder.pid, fd: holder.fd, rootPrefix: canonicalRootPrefix())
+  }
+
+  /// Vnode paths are canonical, so they are compared against the canonical root plus "/".
+  private func canonicalRootPrefix() -> [UInt8] {
+    Array((Self.canonicalPath(root) + "/").utf8)
   }
 
   /// `relative` is the path below the root: `[dir/...]tasks/<name>.output`.

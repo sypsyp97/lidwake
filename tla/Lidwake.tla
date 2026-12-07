@@ -286,9 +286,22 @@ Eval ==
     /\ UNCHANGED <<jBad, sd, userSet, jOwned, jSettle, jPend, memOwned, memPend,
                       assertHeld, termPending, caller, active, battLow, child,
                       childPh, childId, childRes, nextId, orphans, rpc, calm>>
-\* save new lastActive; then the orphan guard, then branch on (hold, owned).
+\* Revision 6 heartbeat: on an active tick (hold /\ memS = S) where only
+\* lastActive differs from the readable journal, the save may be skipped (the
+\* code skips it while the saved lastActive is less than 150 s old). The model
+\* lets the agent skip such saves without bound: an over-approximation, so
+\* every property checked here also holds for the bounded lag. Mutant
+\* "noHeartbeat" restores the revision 5 rule (always save).
+HeartbeatSkip ==
+    /\ Mutation # "noHeartbeat"
+    /\ hold /\ memS = S
+    /\ ~jBad /\ jOwned = memOwned /\ jPend = memPend
+    /\ UNCHANGED <<jOwned, jSettle, jPend, jBad>>
+
+\* save new lastActive (or skip it, HeartbeatSkip); then the orphan guard,
+\* then branch on (hold, owned).
 TSaveLA ==
-    /\ pc = "t_saveLA" /\ Save
+    /\ pc = "t_saveLA" /\ (Save \/ HeartbeatSkip)
     /\ IF memPend # 0 /\ Guard
        THEN pc' = "t_probe" /\ UNCHANGED caller
        ELSE pc' = Branch /\ caller' = BranchCaller
@@ -585,6 +598,10 @@ EventuallyRestored == <>[](sd = userSet)
 \* Weaker liveness that survives a corrupt journal: lidwake does not keep the
 \* Mac awake against the user's intent for good (battery and heat).
 EventuallyNoUnwantedHold == <>[](sd => userSet)
+
+\* Reachability witness for the heartbeat: between ticks, the disk lags the
+\* in-memory lastActive. Expected violated in revision 6, held by "noHeartbeat".
+HeartbeatNeverLags == pc = "idle" => jSettle = memS
 
 \* Reachability witnesses (expected violated): the recovery paths are taken.
 NeverQuarantines == pc # "s_quar"

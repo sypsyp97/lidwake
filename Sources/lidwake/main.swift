@@ -5,7 +5,7 @@ import os
 
 private let log = Logger(subsystem: "dev.lidwake", category: "cli")
 
-/// Live inputs: force file, herdr socket, open task files, internal battery.
+/// `status` inputs, read eagerly: force file, one herdr snapshot, one full task scan, battery.
 struct SystemInputs: InputsProvider {
   let forceFile: URL
   let herdr: HerdrClient
@@ -26,6 +26,27 @@ struct SystemInputs: InputsProvider {
       log.debug("herdr unreachable: \(String(describing: error), privacy: .public)")
       return nil
     }
+  }
+}
+
+/// `run` inputs: a herdr subscription and an event-gated task watch, read lazily.
+struct LiveSources: InputSources {
+  let forceFile: URL
+  let herdr: HerdrWatch
+  let tasks: TaskWatch
+  /// Kept for the process lifetime; nil when the stream did not start.
+  let events: TaskFileEvents?
+
+  func power() -> PowerState { PowerSource.read() }
+
+  func forced() -> Bool { FileManager.default.fileExists(atPath: forceFile.path) }
+
+  func herdrWorking() -> Bool? { herdr.working() }
+
+  /// Without an FSEvents stream every read is a full scan (revision 5 behaviour).
+  func backgroundTask() -> Bool {
+    if events == nil { tasks.markDirty() }
+    return tasks.hasOpenTaskOutput()
   }
 }
 
@@ -122,12 +143,29 @@ func stateDirectory() -> URL {
   return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".lidwake")
 }
 
+let herdrSocket = FileManager.default.homeDirectoryForCurrentUser
+  .appendingPathComponent(".config/herdr/herdr.sock").path
+let taskRoot = URL(fileURLWithPath: "/private/tmp/claude-\(getuid())")
+
 func systemInputs(stateDir: URL) -> SystemInputs {
-  let home = FileManager.default.homeDirectoryForCurrentUser
-  return SystemInputs(
+  SystemInputs(
     forceFile: stateDir.appendingPathComponent("force"),
-    herdr: HerdrClient(socketPath: home.appendingPathComponent(".config/herdr/herdr.sock").path),
-    scanner: TaskFileScanner(root: URL(fileURLWithPath: "/private/tmp/claude-\(getuid())")))
+    herdr: HerdrClient(socketPath: herdrSocket),
+    scanner: TaskFileScanner(root: taskRoot))
+}
+
+func liveInputs(stateDir: URL) -> LazyInputs {
+  let tasks = TaskWatch(scanner: TaskFileScanner(root: taskRoot))
+  let events = TaskFileEvents(root: taskRoot) { tasks.markDirty() }
+  let started = events.start()
+  if !started {
+    log.error("no FSEvents stream on \(taskRoot.path, privacy: .public); scanning every read")
+  }
+  return LazyInputs(
+    sources: LiveSources(
+      forceFile: stateDir.appendingPathComponent("force"),
+      herdr: HerdrWatch(socketPath: herdrSocket), tasks: tasks,
+      events: started ? events : nil))
 }
 
 @MainActor
@@ -143,7 +181,7 @@ func run(dryRun: Bool, ticks: Int?, interval: TimeInterval, stateDir: URL) throw
     dryRun ? DryRunAssertion() : PowerAssertion(name: "lidwake: Claude Code work active")
   let store = JournalStore(directory: directory)
   let controller = Controller(
-    provider: systemInputs(stateDir: stateDir), sleep: sleep, assertion: assertion, store: store,
+    provider: liveInputs(stateDir: stateDir), sleep: sleep, assertion: assertion, store: store,
     probe: LiveProcessProbe())
   controller.start(now: Date())
   let runner = Runner(controller: controller, ticks: ticks, dryRun: dryRun)

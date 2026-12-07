@@ -10,7 +10,11 @@ Background (prior art read before design: jtc268/clamshell, pehqge/coffee, Turbo
 - `SleepDisabled` is readable without root from the IORegistry entry `IOPMrootDomain`, property `"SleepDisabled"`.
 - herdr socket `~/.config/herdr/herdr.sock`: newline-delimited JSON; request `{"id":"s1","method":"session.snapshot","params":{}}\n`; the server answers one line and closes the connection (no reuse possible).
   Response shape: `{"id":"s1","result":{"snapshot":{"agents":[{"pane_id":"w49:p1","agent":"claude","agent_status":"working", ...}, ...], ...}}}`. Status values: idle, working, blocked, done, unknown.
-- Claude Code background tasks keep their output file open while they run: `/private/tmp/claude-<uid>/<project>/<session>/tasks/<id>.output`.
+- herdr ≥ 0.9.5 also offers `events.subscribe` (verified 2026-12-07 against herdr 0.9.5): request `{"id":..,"method":"events.subscribe","params":{"subscriptions":[{"type":..}, ...]}}\n`; the server answers `{"id":..,"result":{"type":"subscription_started"}}\n` and then keeps the connection open and writes one JSON line per event: `{"event":"<type>","data":{...}}`. A second request on the same connection makes the server close it. `pane.agent_status_changed` needs a `pane_id` per subscription (`{"type":"pane.agent_status_changed","pane_id":"w6P:p1"}`); its data holds `pane_id` and `agent_status`. `pane.created`, `pane.closed`, `pane.exited`, `pane.agent_detected` take no parameter. Snapshot `result.snapshot.panes` is a list of objects with `pane_id`.
+- Claude Code background tasks keep their output file open while they run: `/private/tmp/claude-<uid>/<project>/<session>/tasks/<id>.output`. Claude Code creates a new output file for every task (its shell writes to it on fds 1 and 2).
+- FSEvents (`kFSEventStreamCreateFlagFileEvents`, `UseCFTypes`, `WatchRoot`) on a root under `/private/tmp` reports file creation and writes below it, works for a root that does not exist yet, and reports `RootChanged` when the root is deleted or created. Opening a file without writing it produces no event. A write is reported when the writing fd is closed (verified 2026-12-07: no event while the fd stays open, one event after close); creation is reported at once.
+
+Revision 6 (2026-12-07): 100× lower CPU per tick. The task scan becomes event-gated (§4b), herdr is followed through a subscription (§3b), inputs are evaluated lazily (§8b), and an active tick may skip a save that changes only lastActive (§8, heartbeat).
 
 ## 1. Decision (pure)
 ```swift
@@ -41,9 +45,21 @@ On AC power the charge is ignored (AC with 5% still holds when active).
 ## 2. herdr snapshot parsing (pure)
 ```swift
 public enum HerdrError: Error, Equatable { case malformed, timeout, tooLarge, connect(Int32), io(Int32) }
-public enum HerdrSnapshot { public static func workingAgentCount(_ json: Data) throws -> Int }
+public struct HerdrState: Equatable, Sendable {
+    public var panes: Set<String>     // pane_id of every entry in result.snapshot.panes
+    public var working: Set<String>   // pane_id of every agent with agent_status == "working"
+    public init(panes: Set<String>, working: Set<String>)
+}
+public enum HerdrEvent: Equatable, Sendable { case status(paneID: String, working: Bool), topology }
+public enum HerdrSnapshot {
+    public static func workingAgentCount(_ json: Data) throws -> Int
+    public static func state(_ json: Data) throws -> HerdrState
+    public static func event(_ line: Data) throws -> HerdrEvent
+}
 ```
-Counts entries in `result.snapshot.agents` whose `agent_status == "working"`. Missing `agents` key (but valid `result.snapshot`) ⇒ 0. Not JSON, no `result`, or `result.snapshot` missing ⇒ throws `HerdrError.malformed`. An `error` object in the response (`{"id":..,"error":{...}}`) ⇒ `.malformed`.
+`workingAgentCount`: counts entries in `result.snapshot.agents` whose `agent_status == "working"`. Missing `agents` key (but valid `result.snapshot`) ⇒ 0. Not JSON, no `result`, or `result.snapshot` missing ⇒ throws `HerdrError.malformed`. An `error` object in the response (`{"id":..,"error":{...}}`) ⇒ `.malformed`.
+`state`: same envelope rules as `workingAgentCount` (same inputs throw `.malformed`). `panes` = the `pane_id` strings of `result.snapshot.panes` (missing key ⇒ empty; not a list of objects with a string `pane_id` ⇒ `.malformed`). `working` = the `pane_id` of each `agents` entry whose `agent_status == "working"` (an agent entry without a string `pane_id` ⇒ `.malformed`). For every response with one agent per pane: `!state.working.isEmpty == (workingAgentCount > 0)`.
+`event`: one subscription line (without its newline). `{"event":"pane.agent_status_changed","data":{"pane_id":P,"agent_status":S,...}}` ⇒ `.status(paneID: P, working: S == "working")`. `event` equal to `pane.created`, `pane.closed`, `pane.exited` or `pane.agent_detected` ⇒ `.topology` (data ignored). Anything else (not JSON, not an object, other or missing `event`, status event without string `pane_id` or `agent_status`, an `error` object) ⇒ throws `.malformed`.
 
 ## 3. herdr client (socket, bounded)
 ```swift
@@ -57,6 +73,32 @@ public struct HerdrClient: Sendable {
 - The socket fd is closed on every path (success, timeout, error). Repeated calls must not grow the process's open-fd count.
 - Request line exactly: `{"id":"lidwake","method":"session.snapshot","params":{}}` + `\n`.
 
+## 3b. herdr watch (subscription, revision 6)
+```swift
+public final class HerdrWatch: Sendable {
+    public init(socketPath: String, timeout: TimeInterval = 2)
+    public func working() -> Bool?   // nil = herdr unreachable
+    public func close()              // closes the subscription connection; idempotent; deinit closes
+}
+```
+Purpose: the answer `HerdrClient.snapshot()` + `workingAgentCount > 0` would give, without a snapshot per call. A synced watch answers from memory after one non-blocking read; no thread, timer or dispatch source of its own.
+- Sync (when no subscription is open): (1) snapshot S1 through `HerdrClient(socketPath:timeout:)`; any error ⇒ return nil. (2) Open a second AF_UNIX connection (same timeouts and SO_NOSIGPIPE as §3) and send exactly one line: `{"id":"lidwake-sub","method":"events.subscribe","params":{"subscriptions":[{"type":"pane.created"},{"type":"pane.closed"},{"type":"pane.exited"},{"type":"pane.agent_detected"}` followed by `,{"type":"pane.agent_status_changed","pane_id":<P>}` for each pane P of S1 in ascending order (P JSON-encoded), then `]}}` + `\n`. Read until the first newline: it must be a JSON object with `id == "lidwake-sub"` and `result.type == "subscription_started"`. Bytes after that newline are kept as event input. Connect failure, timeout, EOF, error response or any other first line ⇒ close it and return `!state(S1).working.isEmpty` (one polled answer; the next call starts a new sync). (3) Snapshot S2; error ⇒ close the subscription, return nil. (4) If S2's pane set differs from S1's ⇒ close the subscription and repeat (2)–(4) with S1 := S2; after 3 subscription attempts in one call, close and return the polled answer of the last snapshot. (5) Synced: the working set := `state(S2).working`; then apply the kept event input (below); return `!working.isEmpty`.
+- Synced call: read everything the subscription connection has (non-blocking; EAGAIN/EWOULDBLOCK ends the read), split it into lines (a partial last line stays buffered for the next call), apply each line in order: `.status(P, true)` inserts P, `.status(P, false)` removes P. A `.topology` line, a line that throws, EOF, a read error other than EAGAIN/EWOULDBLOCK/EINTR, or more than `HerdrClient.maxResponseBytes` buffered without a newline ⇒ close the subscription and run a sync in the same call. Still synced after the read ⇒ return `!working.isEmpty` without any other I/O.
+- `close()` and every path that drops a subscription close its fd; repeated syncs, failures and calls never grow the process's open-fd count. Thread-safe (internal lock).
+
+## 3c. Lazy inputs (revision 6)
+```swift
+public protocol InputSources: Sendable {
+    func power() -> PowerState
+    func forced() -> Bool
+    func herdrWorking() -> Bool?
+    func backgroundTask() -> Bool
+}
+public struct LazyInputs: InputsProvider { public init(sources: InputSources); public func inputs() -> Inputs }
+extension Decision { public static func isBatteryLow(_ power: PowerState) -> Bool }   // rule 1; evaluate uses it
+```
+`inputs()` calls the sources in this order and stops as soon as the outcome no longer depends on the rest: `power()`; battery low ⇒ `Inputs(forced: false, herdrWorking: nil, backgroundTask: false, power)`. Else `forced()`; true ⇒ `Inputs(forced: true, herdrWorking: nil, backgroundTask: false, power)`. Else `herdrWorking()`; `true` ⇒ `Inputs(forced: false, herdrWorking: true, backgroundTask: false, power)`. Else `backgroundTask()` ⇒ all four values as read. Each called source is called exactly once per `inputs()`; skipped sources are not called. Equivalence: for all source values, `Decision.evaluate(LazyInputs.inputs(), now, lastActive, settle)` equals `Decision.evaluate` of the eagerly read inputs.
+
 ## 4. Background-task scan (libproc)
 ```swift
 public struct TaskFileScanner: Sendable {
@@ -67,6 +109,34 @@ public struct TaskFileScanner: Sendable {
 - True iff some process of the current uid (`proc_listpids(PROC_UID_ONLY, getuid())`, `PROC_PIDLISTFDS`, `PROC_PIDFDVNODEPATHINFO`) has an open vnode whose path is under the canonical root, whose parent directory is named `tasks`, and whose extension is `.output`. Depth between root and `tasks` is free (≥ 0 levels).
 - Not matching: file outside root; `.output` not in a `tasks` dir; other extensions; closed files; a path that merely starts with the root string (`/private/tmp/claude-5010/...` for root `/private/tmp/claude-501`).
 - Processes that deny access (EPERM, exited mid-scan) are skipped silently. Buffers bounded by the counts libproc reports. Repeated scans must not grow memory or open fds.
+
+```swift
+public struct TaskHolder: Equatable, Sendable { public var pid: Int32; public var startTime: UInt64; public var fd: Int32; public init(pid: Int32, startTime: UInt64, fd: Int32) }
+public protocol HolderScanner: Sendable {
+    func findHolder() -> TaskHolder?          // full scan; the first matching (process, fd)
+    func holds(_ holder: TaskHolder) -> Bool  // O(1) re-check of one (process, fd)
+}
+extension TaskFileScanner: HolderScanner {}
+```
+- `findHolder()`: the same scan and matching rules as `hasOpenTaskOutput()`; returns the pid, the fd and the process start time (same clock as `ProcessIdentity.startTime`: sysctl `p_starttime` sec*1e6+usec) of a match, nil when there is none. `hasOpenTaskOutput() == (findHolder() != nil)`.
+- `holds(h)`: true iff a process with pid `h.pid` exists, its start time equals `h.startTime`, and its fd `h.fd` is an open vnode whose path matches the rules above (canonical root resolved again). A reused pid, a closed or reused fd that now points elsewhere, or a dead process ⇒ false. No process list, no other fd is read.
+
+## 4b. Event-gated task watch (revision 6)
+```swift
+public final class TaskWatch: Sendable {
+    public init(scanner: HolderScanner)   // starts dirty, no witness
+    public func markDirty()               // callable from any thread
+    public func hasOpenTaskOutput() -> Bool
+}
+public final class TaskFileEvents: Sendable {
+    public init(root: URL, latency: TimeInterval = 1, onChange: @escaping @Sendable () -> Void)
+    public func start() -> Bool   // false: the FSEvents stream could not be created or started
+    public func stop()            // idempotent; deinit stops
+}
+```
+- `hasOpenTaskOutput()`: (1) with a witness W: `scanner.holds(W)` ⇒ true; otherwise drop W and become dirty. (2) Not dirty ⇒ false, no scanner call. (3) Dirty ⇒ clear dirty BEFORE scanning (a `markDirty` during the scan keeps the next call dirty), W := `scanner.findHolder()`, return W != nil. So after a positive answer only a full scan can make the answer false, and a false answer is reused only until the next `markDirty`.
+- Contract change (revision 6): a holder that appears without any `markDirty` since the last full scan is found only after the next `markDirty`. With `TaskFileEvents` wired to `markDirty`, that is a process that opens an already existing task output file and does not write to it. Every Claude Code task creates its output file, so every task start marks the watch dirty.
+- `TaskFileEvents`: one FSEvents stream on the canonical root (`TaskFileScanner.canonicalPath`) with flags FileEvents | UseCFTypes | WatchRoot | NoDefer, the given latency, delivered on a private serial queue. `onChange()` is called once per delivered batch that contains at least one of: a path below the canonical root whose relative part satisfies the task-output rule (`[dir/...]tasks/<name>.output`); a directory event with ItemRenamed (a renamed-in directory can hold task files); any event with MustScanSubDirs, UserDropped, KernelDropped, EventIdsWrapped, RootChanged, Mount or Unmount. Other batches call nothing.
 
 ## 5. Power source (IOKit)
 ```swift
@@ -118,7 +188,8 @@ public struct JournalStore: Sendable {
 ```swift
 public protocol InputsProvider: Sendable { func inputs() -> Inputs }
 public final class Controller {
-    public init(provider: InputsProvider, sleep: SleepControl, assertion: AssertionHolder, store: JournalStore, probe: ProcessProbe, settle: TimeInterval = Decision.defaultSettle)
+    public static let defaultHeartbeat: TimeInterval = 150
+    public init(provider: InputsProvider, sleep: SleepControl, assertion: AssertionHolder, store: JournalStore, probe: ProcessProbe, settle: TimeInterval = Decision.defaultSettle, heartbeat: TimeInterval = Controller.defaultHeartbeat)
     public func start(now: Date)                 // reconcile after crash
     @discardableResult public func tick(now: Date) -> Outcome
     public func stop()                           // clean shutdown
@@ -128,7 +199,8 @@ public final class Controller {
 - Stopped orphan: a pending child that is `.stopped` was never resumed (crash between record and SIGCONT) and never ran pmset ⇒ the controller calls `probe.kill(pending)` and treats it like a running orphan until the probe reports `.gone`.
 - Orphan guard (TLA+ WaitForOrphans): while `journal.pending != nil && probe.state(pending) != .gone`, the controller makes NO `setSleepDisabled` call (start, tick, stop). The assertion still follows hold. When the probe reports it gone, `pending = nil` is saved and normal rules apply from that tick. Reason: a pmset child of a crashed run can land after a later successful clear.
 - `start`: `store.removeStaleTemporaryFiles()`, then `store.load()` (§7: an unreadable journal loads as owned). If `owned`: keep owned=true and `lastActive` as they are, whatever `isSleepDisabled()` returns (a crashed run's pmset child may still land; ownership is only dropped after a successful `setSleepDisabled(false)`). If not owned: nothing.
-- `tick`: evaluate Decision with journal.lastActive; save new lastActive.
+- `tick`: evaluate Decision with journal.lastActive; save new lastActive, subject to the heartbeat rule:
+  - Heartbeat (revision 6, TLA+ `HeartbeatSkip`): the save after the Decision is skipped iff the outcome is active (`hold == true` and reason is forced, herdrWorking or backgroundTask), the last saved journal has the same `owned` and `pending`, both lastActive values are non-nil, and `0 <= newLastActive - savedLastActive < heartbeat`. Every other difference is saved as before (inactive ticks, first activity after nil, clock moved back, owned/pending changes). Every other save (write-ahead, pending record, pending clear, clear, stop) writes the whole in-memory journal, including the current lastActive. So while running, the disk lastActive is never more than `heartbeat` behind memory, and a clean stop leaves no lag. Cost (accepted): after a crash during activity the settle window seen by the next start can be up to `heartbeat` shorter.
   - hold && !owned: read `isSleepDisabled()`. `true` (set by the user, not us) ⇒ do not touch it, owned stays false. `nil` (unreadable) ⇒ do not claim; retry next tick. `false` ⇒ write-ahead: save owned=true FIRST, then `setSleepDisabled(true)`; on throw revert to owned=false and save (retry next tick).
   - hold && owned: if `isSleepDisabled() == false` (e.g. crash between write-ahead and pmset) ⇒ `setSleepDisabled(true)` again; throw ⇒ retry next tick. `true` or `nil` ⇒ no call.
   - !hold && owned: `setSleepDisabled(false)` (idempotent, called even if the flag already reads false or nil); on success owned=false and save; on throw owned stays true, retry next tick.
@@ -149,7 +221,8 @@ public enum CommandError: Error, Equatable { case usage(String) }
 - Usage error ⇒ message on stderr, exit status 64 (EX_USAGE).
 - Single instance: `run` and `restore` take an exclusive non-blocking `flock` on `<stateDir>/lock` (fd opened O_CLOEXEC so spawned children never inherit it; file kept, never unlinked; lock held for the process lifetime, released by the kernel on exit/crash). Lock held by another process ⇒ stderr message, exit 75, nothing read or changed. `on`/`off`/`status` do not lock. A `run --dry-run` uses its own state (`<stateDir>/dry-run/`) and its own lock there, so it never blocks or is blocked by the real agent.
 - `on` creates `<stateDir>/force`, `off` removes it (idempotent). Forced = file exists. State dir `~/.lidwake` (overridable by env `LIDWAKE_STATE_DIR`).
-- `run`: Controller loop on a DispatchSourceTimer (leeway 5 s); SIGTERM/SIGINT ⇒ `stop()` then exit 0. One reused TaskFileScanner/HerdrClient instance; no per-tick unbounded allocations.
+- `run`: Controller loop on a DispatchSourceTimer (leeway 5 s); SIGTERM/SIGINT ⇒ `stop()` then exit 0. Provider = `LazyInputs` over the live sources: power = `PowerSource.read()`, forced = force file exists, herdr = one `HerdrWatch` on `~/.config/herdr/herdr.sock`, background task = one `TaskWatch` over `TaskFileScanner(root: /private/tmp/claude-<uid>)` with one `TaskFileEvents` on the same root whose `onChange` calls `markDirty`. If `TaskFileEvents.start()` returns false: log an error once and call `markDirty()` before every background-task read (revision 5 behaviour: a full scan whenever the input is needed). No per-tick unbounded allocations.
+- `status`: unchanged; reads every input eagerly (one `HerdrClient` snapshot, one full `TaskFileScanner` scan); no watch, no subscription, no FSEvents stream.
 - `restore`: after taking the lock, `removeStaleTemporaryFiles()` then `load()` (§7: an unreadable journal is copied aside and loads as owned, so `restore` then clears the flag). If `pending` is `.stopped` ⇒ kill it first, then poll `state` every 10 ms for up to 2 s until `.gone` (SIGKILL and reaping are asynchronous); if `pending` is still not `.gone` ⇒ stderr "pmset still running", exit 75, nothing changed. Else only if journal owned: `setSleepDisabled(false)`; success ⇒ owned=false, exit 0; throw ⇒ owned stays true, message on stderr, exit 1. Not owned ⇒ exit 0, nothing changed.
 - `status`: prints the inputs, the flag, the journal and the decision; it never writes or deletes a file. The journal comes from `inspect()`: `.missing` prints as `Journal()`; `.unreadable` prints a journal line that contains `unreadable` and says the next `run` or `restore` keeps a copy and treats `SleepDisabled` as owned; the decision then uses lastActive = nil.
   When `<stateDir>` holds files named `journal.json.corrupt-*`, `status` prints one more line `kept unreadable journals: <n> (<names sorted, comma-separated>)`; with none, it prints no such line. It lists names only; it never reads, moves or deletes those files. So the event stays visible after a `run` or `restore` has replaced the unreadable journal.
@@ -165,3 +238,4 @@ public enum CommandError: Error, Equatable { case usage(String) }
 - `swift build -Xswiftc -warnings-as-errors` clean; `swift format lint --strict` clean on Sources.
 - No force-unwrap / force-try in Sources. Errors are thrown or logged, never swallowed without a log line.
 - `leaks --atExit -- .build/debug/lidwake run --dry-run --ticks 20 --interval 0.05` reports 0 leaks.
+- Revision 6 cost target (measured by a benchmark outside the test suite, Background QoS, release build): steady-state CPU per tick at least 100× lower than revision 5 in the idle case (no holder, herdr not working) and the herdr-working case.

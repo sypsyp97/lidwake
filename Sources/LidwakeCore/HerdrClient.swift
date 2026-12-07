@@ -9,7 +9,7 @@ public struct HerdrClient: Sendable {
   private static let chunkSize = 64 * 1024
 
   private let socketPath: String
-  private let timeout: TimeInterval
+  let timeout: TimeInterval
 
   public init(socketPath: String, timeout: TimeInterval = 2) {
     self.socketPath = socketPath
@@ -18,15 +18,26 @@ public struct HerdrClient: Sendable {
   }
 
   public func snapshot() throws -> Data {
+    let deadline = Date().addingTimeInterval(timeout)
+    let fd = try openConnection()
+    defer { close(fd) }
+    try send(Self.request, to: fd, deadline: deadline)
+    return try receiveLine(from: fd, deadline: deadline).line
+  }
+
+  /// A connected socket with the send/receive timeouts and SO_NOSIGPIPE set. The caller
+  /// closes it; on a throw nothing stays open.
+  func openConnection() throws -> Int32 {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { throw HerdrError.io(errno) }
-    defer { close(fd) }
-
-    let deadline = Date().addingTimeInterval(timeout)
-    try configure(fd)
-    try connect(fd)
-    try send(fd, deadline: deadline)
-    return try receive(fd, deadline: deadline)
+    do {
+      try configure(fd)
+      try connect(fd)
+      return fd
+    } catch {
+      close(fd)
+      throw error
+    }
   }
 
   private func configure(_ fd: Int32) throws {
@@ -58,10 +69,10 @@ public struct HerdrClient: Sendable {
     guard result == 0 else { throw HerdrError.connect(errno) }
   }
 
-  private func send(_ fd: Int32, deadline: Date) throws {
+  func send(_ request: [UInt8], to fd: Int32, deadline: Date) throws {
     var offset = 0
-    while offset < Self.request.count {
-      let written = Self.request.withUnsafeBytes { bytes in
+    while offset < request.count {
+      let written = request.withUnsafeBytes { bytes in
         write(fd, bytes.baseAddress.map { $0 + offset }, bytes.count - offset)
       }
       if written < 0 {
@@ -72,7 +83,11 @@ public struct HerdrClient: Sendable {
     }
   }
 
-  private func receive(_ fd: Int32, deadline: Date) throws -> Data {
+  /// The bytes up to the first newline (excluded) or EOF. `rest` holds the bytes read after
+  /// the newline; `terminated` is false when EOF came first.
+  func receiveLine(from fd: Int32, deadline: Date) throws -> (
+    line: Data, rest: [UInt8], terminated: Bool
+  ) {
     var response = Data()
     var chunk = [UInt8](repeating: 0, count: Self.chunkSize)
     while true {
@@ -81,12 +96,12 @@ public struct HerdrClient: Sendable {
         try Self.retryOrThrow(errno, deadline: deadline)
         continue
       }
-      if count == 0 { return response }
+      if count == 0 { return (response, [], false) }
       let bytes = chunk[0..<count]
       if let newline = bytes.firstIndex(of: 0x0A) {
         response.append(contentsOf: bytes[..<newline])
         guard response.count <= Self.maxResponseBytes else { throw HerdrError.tooLarge }
-        return response
+        return (response, Array(bytes[(newline + 1)...]), true)
       }
       response.append(contentsOf: bytes)
       guard response.count <= Self.maxResponseBytes else { throw HerdrError.tooLarge }

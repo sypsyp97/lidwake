@@ -100,10 +100,11 @@ extension LidwakeTests {
             rig.controller.start(now: rig.at(0))
             rig.controller.tick(now: rig.at(0))
             rig.controller.tick(now: rig.at(30))
-            rig.controller.tick(now: rig.at(60))
+            let out = rig.controller.tick(now: rig.at(60))
+            #expect(out.lastActive == rig.at(60))
             #expect(rig.sleep.calls == [true])
             #expect(rig.assertion.held == true)
-            #expect(rig.store.load() == Journal(owned: true, lastActive: rig.at(60)))
+            #expect(rig.store.load() == Journal(owned: true, lastActive: rig.at(0)))
         }
 
         @Test func settlingKeepsHoldThenReleasesAfterSettleWindow() throws {
@@ -221,9 +222,10 @@ extension LidwakeTests {
             rig.controller.start(now: rig.at(5))
             let out = rig.controller.tick(now: rig.at(10))
             #expect(out.hold == true)
-            rig.controller.tick(now: rig.at(40))
+            let later = rig.controller.tick(now: rig.at(40))
+            #expect(later.lastActive == rig.at(40))
             #expect(rig.sleep.calls.isEmpty)
-            #expect(rig.store.load() == Journal(owned: true, lastActive: rig.at(40)))
+            #expect(rig.store.load() == Journal(owned: true, lastActive: rig.at(0)))
             #expect(rig.assertion.held == true)
         }
 
@@ -656,9 +658,10 @@ extension LidwakeTests {
             // Owned and the flag reads false: normally re-applied, but the orphan blocks it.
             let hold = rig.controller.tick(now: rig.at(10))
             #expect(hold.hold == true)
+            #expect(hold.lastActive == rig.at(10))
             #expect(rig.sleep.calls.isEmpty)
             #expect(rig.assertion.held == true)
-            #expect(rig.store.load() == Journal(owned: true, lastActive: rig.at(10), pending: Self.orphan))
+            #expect(rig.store.load() == Journal(owned: true, lastActive: rig.at(0), pending: Self.orphan))
 
             // Idle while owned: normally cleared, but the orphan blocks it.
             rig.provider.current = Fixtures.idle()
@@ -782,11 +785,12 @@ extension LidwakeTests {
             // Owned and the flag reads false: normally re-applied, but the stopped orphan blocks it.
             let hold = rig.controller.tick(now: rig.at(10))
             #expect(hold.hold == true)
+            #expect(hold.lastActive == rig.at(10))
             #expect(!rig.probe.killed.isEmpty)
             #expect(rig.probe.killed.allSatisfy { $0 == Self.orphan })
             #expect(rig.sleep.calls.isEmpty)
             #expect(rig.assertion.held == true)
-            #expect(rig.store.load() == Journal(owned: true, lastActive: rig.at(10), pending: Self.orphan))
+            #expect(rig.store.load() == Journal(owned: true, lastActive: rig.at(0), pending: Self.orphan))
 
             // Still stopped (the kill has not taken effect yet): idle while owned is still blocked.
             rig.provider.current = Fixtures.idle()
@@ -1011,12 +1015,13 @@ extension LidwakeTests {
             rig.controller.start(now: rig.at(10))
             let out = rig.controller.tick(now: rig.at(20))
             #expect(out.hold == true)
+            #expect(out.lastActive == rig.at(20))
             #expect(rig.sleep.calls.isEmpty)
             #expect(rig.assertion.held == true)
-            #expect(rig.store.load() == Journal(owned: true, lastActive: rig.at(20)))
+            #expect(rig.store.load() == Journal(owned: true, lastActive: rig.at(0)))
             rig.controller.stop()
             #expect(rig.sleep.calls == [false])
-            #expect(rig.store.load().owned == false)
+            #expect(rig.store.load() == Journal(owned: false, lastActive: rig.at(20)))
         }
 
         @Test(

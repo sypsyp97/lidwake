@@ -10,12 +10,15 @@ public protocol InputsProvider: Sendable {
 /// Applies each `Decision` to the system. Owns `SleepDisabled` only when it set the flag
 /// itself, and records that in the journal so a later process can undo it.
 public final class Controller {
+  public static let defaultHeartbeat: TimeInterval = 150
+
   private let provider: InputsProvider
   private let sleep: SleepControl
   private let assertion: AssertionHolder
   private let store: JournalStore
   private let probe: ProcessProbe
   private let settle: TimeInterval
+  private let heartbeat: TimeInterval
   private var journal = Journal()
   /// The journal as last written to disk; `persist` writes only when `journal` differs.
   private var saved = Journal()
@@ -23,7 +26,8 @@ public final class Controller {
 
   public init(
     provider: InputsProvider, sleep: SleepControl, assertion: AssertionHolder,
-    store: JournalStore, probe: ProcessProbe, settle: TimeInterval = Decision.defaultSettle
+    store: JournalStore, probe: ProcessProbe, settle: TimeInterval = Decision.defaultSettle,
+    heartbeat: TimeInterval = Controller.defaultHeartbeat
   ) {
     self.provider = provider
     self.sleep = sleep
@@ -31,6 +35,7 @@ public final class Controller {
     self.store = store
     self.probe = probe
     self.settle = settle
+    self.heartbeat = heartbeat
   }
 
   /// Reloads the journal of a previous process. Ownership survives the restart: only a
@@ -47,8 +52,11 @@ public final class Controller {
     let outcome = Decision.evaluate(
       provider.inputs(), now: now, lastActive: journal.lastActive, settle: settle)
     journal.lastActive = outcome.lastActive
+    // The new lastActive is saved before the flag step (TLA+ TSaveLA precedes TProbe/TRead),
+    // so a pmset child recorded by this tick finds it on disk unless the heartbeat skips it.
+    if !isHeartbeatSkip(outcome) { persist() }
     applyFlag(hold: outcome.hold)
-    persist()
+    if journal.owned != saved.owned || journal.pending != saved.pending { persist() }
     applyAssertion(hold: outcome.hold)
     if outcome.hold != lastOutcome?.hold || outcome.reason != lastOutcome?.reason {
       log.info(
@@ -63,6 +71,18 @@ public final class Controller {
     if !orphanAlive() && journal.owned { clear() }
     persist()
     assertion.release()
+  }
+
+  /// An active tick that only moves lastActive forward by less than `heartbeat` since the
+  /// last save is not saved. Every other save writes the current lastActive, so the disk
+  /// lags memory by less than `heartbeat` while running and not at all after `stop`.
+  private func isHeartbeatSkip(_ outcome: Outcome) -> Bool {
+    guard outcome.hold, [.forced, .herdrWorking, .backgroundTask].contains(outcome.reason),
+      journal.owned == saved.owned, journal.pending == saved.pending,
+      let current = journal.lastActive, let disk = saved.lastActive
+    else { return false }
+    let lag = current.timeIntervalSince(disk)
+    return lag >= 0 && lag < heartbeat
   }
 
   /// Holding acts only on a flag that reads false: `true` is the user's setting or already
@@ -100,10 +120,15 @@ public final class Controller {
     }
   }
 
-  /// Ownership is saved with the pending child before the child runs, so a crash in
-  /// between leaves a claim that a later tick re-applies or clears.
+  /// Write-ahead: owned=true is saved before the child is spawned, so a crash at any
+  /// later point leaves a claim that a later tick re-applies or clears. A failed save
+  /// spawns nothing and keeps owned=false.
   private func claim() {
     journal.owned = true
+    guard persist() else {
+      journal.owned = false
+      return
+    }
     journal.owned = write(true)
   }
 

@@ -53,8 +53,7 @@ public enum Decision {
     // Rule 0: a stored time after `now` (clock moved back) counts as `now`, so it never
     // extends the settle window and the corrected value is returned.
     let lastActive = lastActive.map { min($0, now) }
-    let power = inputs.power
-    if power.onBattery, (power.chargePercent ?? 0) < lowBatteryPercent {
+    if isBatteryLow(inputs.power) {
       return Outcome(hold: false, reason: .batteryLow, lastActive: lastActive)
     }
     if let reason = activeReason(inputs) {
@@ -64,6 +63,11 @@ public enum Decision {
       return Outcome(hold: true, reason: .settling, lastActive: lastActive)
     }
     return Outcome(hold: false, reason: .idle, lastActive: lastActive)
+  }
+
+  /// Rule 1: on battery with an unknown charge or a charge below `lowBatteryPercent`.
+  public static func isBatteryLow(_ power: PowerState) -> Bool {
+    power.onBattery && (power.chargePercent ?? 0) < lowBatteryPercent
   }
 
   private static func activeReason(_ inputs: Inputs) -> Reason? {

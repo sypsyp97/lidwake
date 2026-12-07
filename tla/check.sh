@@ -19,6 +19,10 @@
 #               cleared); the old rule (corruptAsUnowned) must fail; the
 #               recovery paths must be reachable; a corruption while a pmset
 #               child is recorded (CorruptWithPending) is a known limitation
+#   heartbeat   revision 6: an active tick may skip a save that changes only
+#               lastActive. The witness HeartbeatNeverLags must be violated
+#               (the skip is reachable) and must hold with the revision 5 rule
+#               (mutant noHeartbeat)
 # Exit status is 0 only when every run gives its expected result.
 set -u
 cd "$(dirname "$0")"
@@ -52,7 +56,7 @@ mkcfg() {
     echo "    Mutation = \"$3\""
     echo "    Corruption = ${5:-FALSE}"
     echo "    CorruptWithPending = ${6:-FALSE}"
-    case " $INVARIANTS NeverQuarantines RestoreNeverQuarantines " in
+    case " $INVARIANTS NeverQuarantines RestoreNeverQuarantines HeartbeatNeverLags " in
       *" $4 "*) echo "INVARIANTS $4" ;;
       *) echo "PROPERTIES $4" ;;
     esac
@@ -130,5 +134,11 @@ for p in NeverQuarantines RestoreNeverQuarantines; do
 done
 mkcfg "$TMP/cor-pend.cfg" FALSE none NoOrphanHold TRUE TRUE
 run "corrupt-limitation-pending/NoOrphanHold" Lidwake "$TMP/cor-pend.cfg" fail NoOrphanHold
+
+echo "== heartbeat (revision 6: the disk lastActive may lag on active ticks)"
+mkcfg "$TMP/hb-reach.cfg" FALSE none HeartbeatNeverLags
+run "heartbeat-reach/HeartbeatNeverLags" Lidwake "$TMP/hb-reach.cfg" fail HeartbeatNeverLags
+mkcfg "$TMP/hb-old.cfg" FALSE noHeartbeat HeartbeatNeverLags
+run "heartbeat-bug-noHeartbeat/HeartbeatNeverLags" Lidwake_bug "$TMP/hb-old.cfg" pass HeartbeatNeverLags
 
 exit $status
