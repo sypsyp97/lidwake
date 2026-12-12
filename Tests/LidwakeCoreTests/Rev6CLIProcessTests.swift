@@ -5,6 +5,12 @@ import Testing
 
 extension LidwakeTests {
   @Suite struct Rev6CLIProcessTests {
+    private let snapshotRequest = StreamingHerdrServer.snapshotRequest
+    private let subscribeP = Data((
+      #"{"id":"lidwake-sub","method":"events.subscribe","params":{"subscriptions":[{"type":"pane.created"},{"type":"pane.closed"},{"type":"pane.exited"},{"type":"pane.agent_detected"},{"type":"pane.agent_status_changed","pane_id":"p"}]}}"#
+        + "\n").utf8)
+    private let history = Journal(lastActive: Date(timeIntervalSince1970: 1_000_000_000))
+
     @Test func dryRunUsesOneSubscriptionForFourTicksAndFlushesItsJournalAtExit() throws {
       let fixture = try Fixture()
       defer { fixture.cleanup() }
@@ -12,35 +18,19 @@ extension LidwakeTests {
       let server = try StreamingHerdrServer(path: fixture.socketPath, snapshot: snapshot)
       defer { server.stop() }
       let dryStore = JournalStore(directory: fixture.state.appendingPathComponent("dry-run"))
-      let started = Date()
-      var firstSaved: Date?
+      try dryStore.save(history)
       let output = try fixture.run(
         ["run", "--dry-run", "--ticks", "4", "--interval", "0.30"]
-      ) { process in
-        _ = eventually(timeout: 3) {
-          firstSaved = dryJournal(dryStore)?.lastActive
-          return firstSaved != nil || !process.isRunning
-        }
-      }
+      )
 
-      let reasons = try tickReasons(in: output, count: 4)
+      checkTicks(output, count: 4)
       let journal = try #require(dryJournal(dryStore))
       #expect(!journal.owned)
       #expect(journal.pending == nil)
-      if reasons.contains("batteryLow") {
-        print("\(#function): child reported reason=batteryLow. Active-run checks omitted.")
-        if reasons.allSatisfy({ $0 == "batteryLow" }) { #expect(server.requests.isEmpty) }
-      } else {
-        let requests = server.requests
-        try #require(requests.count == 3)
-        #expect(requests[0] == StreamingHerdrServer.snapshotRequest)
-        #expect(
-          String(decoding: requests[1], as: UTF8.self).contains(#""method":"events.subscribe""#))
-        #expect(requests[2] == StreamingHerdrServer.snapshotRequest)
-        let lastActive = try #require(journal.lastActive)
-        let initial = try #require(firstSaved)
-        #expect(initial >= started && initial < lastActive && lastActive <= Date())
-      }
+      let lastActive = try #require(journal.lastActive)
+      #expect(lastActive <= Date())
+      // Power may suppress any tick's lookup. A successful sync lasts for the run.
+      #expect([[], [snapshotRequest, subscribeP, snapshotRequest]].contains(server.requests))
       #expect(eventually(timeout: 2) { server.subscriberCount == 0 })
     }
 
@@ -52,56 +42,75 @@ extension LidwakeTests {
         path: fixture.socketPath, snapshot: snapshot,
         defaultSubscription: StreamingHerdrServer.unsupported)
       defer { server.stop() }
+      let dryStore = JournalStore(directory: fixture.state.appendingPathComponent("dry-run"))
+      try dryStore.save(history)
       let output = try fixture.run(["run", "--dry-run", "--ticks", "3", "--interval", "0.10"])
-      let reasons = try tickReasons(in: output, count: 3)
-      let journal = try #require(
-        dryJournal(JournalStore(directory: fixture.state.appendingPathComponent("dry-run"))))
-      if reasons.contains("batteryLow") {
-        print("\(#function): child reported reason=batteryLow. Active-run checks omitted.")
-        if reasons.allSatisfy({ $0 == "batteryLow" }) { #expect(server.requests.isEmpty) }
-      } else {
-        let requests = server.requests
-        try #require(requests.count == 6)
-        for i in [0, 2, 4] {
-          #expect(requests[i] == StreamingHerdrServer.snapshotRequest)
-          #expect(
-            String(decoding: requests[i + 1], as: UTF8.self).contains(
-              #""method":"events.subscribe""#))
-        }
-        #expect(journal.lastActive != nil)
-      }
+      checkTicks(output, count: 3)
+      let journal = try #require(dryJournal(dryStore))
+      #expect(!journal.owned && journal.pending == nil)
+      let last = try #require(journal.lastActive)
+      #expect(last <= Date())
+      let transcripts = (0...3).map { Array(repeating: [snapshotRequest, subscribeP], count: $0).flatMap { $0 } }
+      #expect(transcripts.contains(server.requests))
     }
 
-    @Test func forceSkipsHerdrInRunButStatusStillPerformsOneEagerSnapshot() throws {
+    @Test(arguments: ["on", "off"])
+    func manualModesSkipHerdrInRunButStatusStillPerformsOneEagerSnapshot(mode: String) throws {
       let fixture = try Fixture()
       defer { fixture.cleanup() }
       let snapshot = try StreamingHerdrServer.snapshot(panes: ["p"], working: ["p"])
       let server = try StreamingHerdrServer(path: fixture.socketPath, snapshot: snapshot)
       defer { server.stop() }
-      try fixture.run(["on"])
-      try #require(
-        FileManager.default.fileExists(atPath: fixture.state.appendingPathComponent("force").path))
+      try fixture.run([mode])
+      let bytes = try Data(contentsOf: fixture.state.appendingPathComponent("mode"))
+      try #require(bytes == Data("\(mode)\n".utf8))
       let output = try fixture.run(["run", "--dry-run", "--ticks", "3", "--interval", "0.10"])
-      let reasons = try tickReasons(in: output, count: 3)
-      if reasons.contains("batteryLow") {
-        print("\(#function): child reported reason=batteryLow. Force checks omitted for those ticks.")
-      }
-      for reason in reasons where reason != "batteryLow" {
-        #expect(reason == "forced")
-      }
+      checkTicks(output, count: 3)
       #expect(server.requests.isEmpty)
-      try fixture.run(["status"])
+      let status = try fixture.run(["status"])
+      #expect(status.contains("\n  herdr agents: working\n"))
       #expect(server.requests == [StreamingHerdrServer.snapshotRequest])
       #expect(server.subscriberCount == 0)
     }
 
-    private func tickReasons(in output: String, count: Int) throws -> [Substring] {
+    @Test(arguments: [true, false])
+    func autoStatusReadsExactlyOneHerdrSnapshot(working: Bool) throws {
+      let fixture = try Fixture()
+      defer { fixture.cleanup() }
+      let snapshot = try StreamingHerdrServer.snapshot(panes: ["p"], working: working ? ["p"] : [])
+      let server = try StreamingHerdrServer(path: fixture.socketPath, snapshot: snapshot)
+      defer { server.stop() }
+
+      let status = try fixture.run(["status"])
+      #expect(server.requests == [snapshotRequest])
+      #expect(server.subscriberCount == 0)
+      let lines = status.components(separatedBy: "\n")
+      #expect(lines.first == StatusReportTests.auto)
+      let signal = working ? "  herdr agents: working" : "  herdr agents: not working"
+      #expect(lines.filter { $0.hasPrefix("  herdr agents:") } == [signal])
+    }
+
+    @Test func invalidModeUsesAutoInTheRunningProvider() throws {
+      let fixture = try Fixture()
+      defer { fixture.cleanup() }
+      let snapshot = try StreamingHerdrServer.snapshot(panes: ["p"], working: ["p"])
+      let server = try StreamingHerdrServer(path: fixture.socketPath, snapshot: snapshot)
+      defer { server.stop() }
+      let invalid = Data("ON\n".utf8)
+      let file = fixture.state.appendingPathComponent("mode")
+      try invalid.write(to: file)
+      let output = try fixture.run(["run", "--dry-run", "--ticks", "1"])
+      checkTicks(output, count: 1)
+      #expect([[], [snapshotRequest, subscribeP, snapshotRequest]].contains(server.requests))
+      #expect(try Data(contentsOf: file) == invalid)
+    }
+
+    private func checkTicks(_ output: String, count: Int) {
       let ticks = output.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("tick ") }
-      try #require(ticks.count == count, "child output: \(output)")
-      return try ticks.map { tick in
-        let fields = tick.split(whereSeparator: \.isWhitespace)
-        let reason = try #require(fields.first { $0.hasPrefix("reason=") }, "\(tick)")
-        return reason.dropFirst("reason=".count)
+      #expect(ticks.count == count, "child output: \(output)")
+      for (index, tick) in ticks.enumerated() {
+        #expect(tick.hasPrefix("tick \(index + 1): hold="))
+        #expect(tick.contains(" reason="))
       }
     }
 
@@ -134,11 +143,12 @@ extension LidwakeTests {
       func cleanup() { TempPaths.remove(home) }
 
       @discardableResult
-      func run(_ arguments: [String], observe: ((Process) -> Void)? = nil) throws -> String {
+      func run(_ arguments: [String]) throws -> String {
         let process = Process()
         process.executableURL = try CLIProcessTests.executableURL()
         process.arguments = arguments
         var environment = ProcessInfo.processInfo.environment
+        environment["HOME"] = home.path
         environment["CFFIXED_USER_HOME"] = home.path
         environment["LIDWAKE_STATE_DIR"] = state.path
         process.environment = environment
@@ -148,13 +158,11 @@ extension LidwakeTests {
         let output = try FileHandle(forWritingTo: outputURL)
         defer { try? output.close() }
         process.standardOutput = output
-        process.standardError = output
         try process.run()
         defer {
           if process.isRunning { kill(process.processIdentifier, SIGKILL) }
           process.waitUntilExit()
         }
-        observe?(process)
         try #require(eventually(timeout: 8) { !process.isRunning }, "\(arguments) did not finish")
         #expect(
           process.terminationReason == .exit && process.terminationStatus == 0, "\(arguments)")

@@ -5,6 +5,15 @@ import Testing
 extension LidwakeTests {
     /// Spec §9: CLIParser.parse.
     @Suite struct CLIParserTests {
+        static let usage = """
+            usage: lidwake status                show what lidwake does now and why
+                   lidwake on | auto | off       set the mode: on = always awake, even with the lid closed;
+                                                 auto = awake while Claude Code or herdr agents work (default);
+                                                 off = never keep the Mac awake
+                   lidwake restore               clear SleepDisabled if lidwake set it
+                   lidwake run [--dry-run] [--ticks N] [--interval SECONDS]
+            """
+
         @Test func runDefaults() throws {
             #expect(try CLIParser.parse(["run"]) == .run(dryRun: false, ticks: nil, interval: 30))
         }
@@ -34,6 +43,10 @@ extension LidwakeTests {
 
         @Test func on() throws {
             #expect(try CLIParser.parse(["on"]) == .on)
+        }
+
+        @Test func auto() throws {
+            #expect(try CLIParser.parse(["auto"]) == .auto)
         }
 
         @Test func off() throws {
@@ -82,6 +95,8 @@ extension LidwakeTests {
                 ["on", "--ticks", "1"],
                 ["off", "--interval", "5"],
                 ["off", "x"],
+                ["auto", "x"],
+                ["auto", "--dry-run"],
                 ["restore", "--dry-run"],
                 ["restore", "extra"],
             ] as [[String]]
@@ -89,7 +104,7 @@ extension LidwakeTests {
         func usageErrors(args: [String]) {
             let error = #expect(throws: CommandError.self) { try CLIParser.parse(args) }
             if case .usage(let message)? = error {
-                #expect(!message.isEmpty)
+                #expect(message.contains(Self.usage), "\(args): \(message)")
             }
         }
     }

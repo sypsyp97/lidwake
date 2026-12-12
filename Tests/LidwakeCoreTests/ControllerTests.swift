@@ -88,7 +88,7 @@ extension LidwakeTests {
             rig.controller.start(now: rig.at(0))
             #expect(rig.controller.tick(now: rig.at(0)).reason == .forced)
             rig.provider.current = Inputs(
-                forced: false, herdrWorking: nil, backgroundTask: true, power: Fixtures.acPower)
+                mode: .auto, herdrWorking: nil, backgroundTask: true, power: Fixtures.acPower)
             let out = rig.controller.tick(now: rig.at(10))
             #expect(out.reason == .backgroundTask)
             #expect(out.lastActive == rig.at(10))
@@ -489,7 +489,7 @@ extension LidwakeTests {
             let rig = try Rig(sleepState: false, inputs: Fixtures.working())
             defer { withExtendedLifetime(rig) { rig.cleanup() } }
             rig.controller.start(now: rig.at(0))
-            // (inputs, time, expected hold): active, settling, idle, idle, forced, battery low, active.
+            let off = Inputs(mode: .off, herdrWorking: true, backgroundTask: true, power: Fixtures.acPower)
             let steps: [(Inputs, TimeInterval, Bool)] = [
                 (Fixtures.working(), 0, true),
                 (Fixtures.idle(), 100, true),
@@ -498,12 +498,20 @@ extension LidwakeTests {
                 (Fixtures.forced(), 460, true),
                 (Fixtures.forced(power: Fixtures.lowBattery), 490, false),
                 (Fixtures.working(), 520, true),
+                (off, 550, false),
+                (Fixtures.idle(), 580, true),
+                (Fixtures.idle(), 820, false),
             ]
             for (inputs, seconds, expected) in steps {
                 rig.provider.current = inputs
                 let out = rig.controller.tick(now: rig.at(seconds))
                 #expect(out.hold == expected, "at t+\(seconds)")
                 #expect(rig.assertion.held == out.hold, "at t+\(seconds)")
+                if inputs.mode == .off {
+                    #expect(out.reason == .off)
+                    #expect(rig.sleep.calls == [true, false, true, false, true, false])
+                    #expect(rig.store.inspect() == .valid(Journal(owned: false, lastActive: rig.at(520))))
+                }
             }
         }
 

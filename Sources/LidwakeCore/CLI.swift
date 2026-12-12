@@ -2,7 +2,7 @@ import Foundation
 
 public enum Command: Equatable {
   case run(dryRun: Bool, ticks: Int?, interval: TimeInterval)
-  case status, on, off, restore
+  case status, on, auto, off, restore
 }
 
 public enum CommandError: Error, Equatable {
@@ -14,8 +14,12 @@ public enum CLIParser {
   /// One day. Also rejects NaN and infinity, which fail every comparison or this bound.
   private static let maxInterval: TimeInterval = 86_400
   private static let usage = """
-    usage: lidwake run [--dry-run] [--ticks N] [--interval SECONDS]
-           lidwake status | on | off | restore
+    usage: lidwake status                show what lidwake does now and why
+           lidwake on | auto | off       set the mode: on = always awake, even with the lid closed;
+                                         auto = awake while Claude Code or herdr agents work (default);
+                                         off = never keep the Mac awake
+           lidwake restore               clear SleepDisabled if lidwake set it
+           lidwake run [--dry-run] [--ticks N] [--interval SECONDS]
     """
 
   /// `args` excludes argv[0].
@@ -23,7 +27,7 @@ public enum CLIParser {
     guard let name = args.first else { throw CommandError.usage(usage) }
     let options = args.dropFirst()
     let simple: [String: Command] = [
-      "status": .status, "on": .on, "off": .off, "restore": .restore,
+      "status": .status, "on": .on, "auto": .auto, "off": .off, "restore": .restore,
     ]
     if let command = simple[name] {
       guard options.isEmpty else { throw CommandError.usage("\(name) takes no options\n\(usage)") }

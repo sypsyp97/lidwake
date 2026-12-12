@@ -203,9 +203,9 @@ extension LidwakeTests {
         if input.power.onBattery && (input.power.chargePercent ?? -1) < 20 {
           outcome = Outcome(hold: false, reason: .batteryLow, lastActive: previous)
           active = false
-        } else if input.forced || input.herdrWorking == true || input.backgroundTask {
+        } else if input.mode == .on || input.herdrWorking == true || input.backgroundTask {
           let reason: Reason =
-            input.forced ? .forced : (input.herdrWorking == true ? .herdrWorking : .backgroundTask)
+            input.mode == .on ? .forced : (input.herdrWorking == true ? .herdrWorking : .backgroundTask)
           outcome = Outcome(hold: true, reason: reason, lastActive: now)
           active = true
         } else {
@@ -380,7 +380,7 @@ extension LidwakeTests {
       case .forced: Fixtures.forced()
       case .herdr: Fixtures.working()
       case .background:
-        Inputs(forced: false, herdrWorking: nil, backgroundTask: true, power: Fixtures.acPower)
+        Inputs(mode: .auto, herdrWorking: nil, backgroundTask: true, power: Fixtures.acPower)
       case .batteryLow: Fixtures.forced(power: Fixtures.lowBattery)
       default: Fixtures.idle()
       }

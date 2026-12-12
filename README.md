@@ -5,17 +5,28 @@ When the work stops, lidwake restores normal sleep.
 
 ## How it works
 
+lidwake has three modes:
+
+- `on`: the Mac always stays awake, even with the lid closed.
+- `auto`: the Mac stays awake while Claude Code or herdr agents work, then for 5 more minutes. This is the default.
+- `off`: lidwake never keeps the Mac awake.
+
+`lidwake on`, `lidwake auto` and `lidwake off` set the mode. The mode is stored in `~/.lidwake/mode`, so it survives restarts.
+A running agent applies a new mode within about a second.
+An invalid mode file counts as `auto`, and `lidwake status` shows the problem.
+
 Every 30 seconds, lidwake reads these inputs:
 
-- The force file `~/.lidwake/force` (`lidwake on` creates it, `lidwake off` removes it).
+- The mode file `~/.lidwake/mode`.
 - The herdr socket `~/.config/herdr/herdr.sock`. One or more agents with status `working` count as active.
 - Open Claude Code task output files `/private/tmp/claude-<uid>/**/tasks/*.output`. A running background task keeps its file open.
 - The internal battery.
 
-If one input is active, lidwake runs `sudo -n /usr/bin/pmset -a disablesleep 1`.
+In mode `on`, or in mode `auto` when the work is active, lidwake runs `sudo -n /usr/bin/pmset -a disablesleep 1`.
 It also holds a `PreventUserIdleSystemSleep` power assertion.
 After the work stops, lidwake waits 5 minutes. Then it runs `pmset -a disablesleep 0`.
-On battery power below 20 % charge, lidwake always releases the hold.
+In mode `off`, lidwake releases the hold at once.
+On battery power below 20 % charge, lidwake always releases the hold, also in mode `on`.
 
 lidwake writes `~/.lidwake/journal.json` before it sets the flag.
 If lidwake stops unexpectedly, the next run reads the journal and keeps ownership of the flag.
@@ -63,12 +74,19 @@ If the clock moves back, a last-active time in the future counts as now, so the 
 | command | action |
 |---|---|
 | `lidwake run [--dry-run] [--ticks N] [--interval S]` | Run the control loop. `--dry-run` prints the `pmset` commands and does not run them. |
-| `lidwake status` | Show the inputs, the `SleepDisabled` flag, the journal, and the decision. |
-| `lidwake on` / `lidwake off` | Force the hold on, or remove the force. |
+| `lidwake status` | Show the mode, what lidwake does now and why, what happens when you close the lid, and whether the agent runs. Notes say what happens next. The signals and internal sections show the inputs, the journal and the decision. |
+| `lidwake on` / `lidwake auto` / `lidwake off` | Set the mode. The command prints the new mode. If the agent does not run, it also prints how to start the agent. If lidwake cannot change the mode file, it prints the path and the reason, for example `lidwake: cannot change /Users/x/.lidwake/mode: Operation not permitted`, and exits with status 1. |
 | `lidwake restore` | Run `pmset -a disablesleep 0` if lidwake owns the flag. If the command fails, lidwake keeps the ownership and exits with status 1. `restore` kills a recorded child that is stopped. If the child has not ended yet, `restore` changes nothing and exits with status 75; run it again. |
 
+`lidwake status` never creates, changes or deletes a file.
 Set `LIDWAKE_STATE_DIR` to use a state directory other than `~/.lidwake`.
 Logs go to the unified log: `log stream --predicate 'subsystem == "dev.lidwake"'`.
+
+## Upgrade from revision 6
+
+Revision 7 no longer reads the file `~/.lidwake/force`.
+If you want the old forced behaviour, run `lidwake on`.
+Then delete the force file: `rm ~/.lidwake/force`.
 
 ## Uninstall
 

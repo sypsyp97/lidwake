@@ -39,5 +39,5 @@ python3 -m json.tool "$ISO/state/dry-run/journal.json"                # valid jo
 ## Gotchas
 - `--dry-run` uses `<state>/dry-run/`, not `<state>/`: put test journals there.
 - The dry run reads the real `SleepDisabled` once at start (the live agent may hold it at 1), then simulates. Its `would run` lines depend on that read.
-- `status` builds a `JournalStore`, which creates a missing state directory. Compare listings of an existing directory.
+- Since revision 7 `status` creates nothing, not even a missing state directory (`ls "$ISO/state"` still fails after `LW status`).
 - A chmod 000 journal cannot be copied: load still returns owned, journal.json stays as it was until the next save. Restore the mode before cleanup.

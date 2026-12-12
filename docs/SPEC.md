@@ -16,17 +16,20 @@ Background (prior art read before design: jtc268/clamshell, pehqge/coffee, Turbo
 
 Revision 6 (2026-12-07): 100× lower CPU per tick. The task scan becomes event-gated (§4b), herdr is followed through a subscription (§3b), inputs are evaluated lazily (§8b), and an active tick may skip a save that changes only lastActive (§8, heartbeat).
 
+Revision 7 (2026-12-12): three modes and a readable `status`. The force file is replaced by a mode file with three values: `on` (always awake), `auto` (awake while work is active, the default), `off` (never awake) (§9b). A mode change reaches a running agent at once through a Darwin notification (§9). `status` says in plain words what lidwake does now, why, whether the agent runs, and what the flag is (§9c). Revision 7 no longer reads `<stateDir>/force`.
+
 ## 1. Decision (pure)
 ```swift
 public struct PowerState: Equatable, Sendable { public var onBattery: Bool; public var chargePercent: Int?; public init(onBattery: Bool, chargePercent: Int?) }
+public enum Mode: String, Equatable, Sendable, CaseIterable { case on, auto, off }   // §9b
 public struct Inputs: Equatable, Sendable {
-    public var forced: Bool          // manual "on"
+    public var mode: Mode            // lidwake on | auto | off
     public var herdrWorking: Bool?   // nil = herdr unreachable
     public var backgroundTask: Bool  // a task output file is open
     public var power: PowerState
-    public init(forced: Bool, herdrWorking: Bool?, backgroundTask: Bool, power: PowerState)
+    public init(mode: Mode, herdrWorking: Bool?, backgroundTask: Bool, power: PowerState)
 }
-public enum Reason: String, Equatable, Sendable { case forced, herdrWorking, backgroundTask, settling, idle, batteryLow }
+public enum Reason: String, Equatable, Sendable { case forced, herdrWorking, backgroundTask, settling, idle, batteryLow, off }
 public struct Outcome: Equatable, Sendable { public var hold: Bool; public var reason: Reason; public var lastActive: Date?; public init(hold: Bool, reason: Reason, lastActive: Date?) }
 public enum Decision {
     public static let defaultSettle: TimeInterval = 300
@@ -36,8 +39,9 @@ public enum Decision {
 ```
 Rules, in order:
 0. Clock moved back: if `lastActive > now`, the rules below use `now` in its place, and every Outcome returns `now` where a rule says "lastActive unchanged". So a stored time in the future never extends the settle window beyond `settle` seconds after `now`, and the corrected value is what the Controller saves. `lastActive <= now` and nil are used as given.
-1. batteryLow = `power.onBattery && (chargePercent == nil || chargePercent! < 20)`. If batteryLow: `hold=false, reason=.batteryLow`; lastActive unchanged. Battery low overrides everything, including forced.
-2. active = forced || herdrWorking == true || backgroundTask. Reason priority when active: forced > herdrWorking > backgroundTask. Active ⇒ `hold=true`, `lastActive=now`.
+1. batteryLow = `power.onBattery && (chargePercent == nil || chargePercent! < 20)`. If batteryLow: `hold=false, reason=.batteryLow`; lastActive unchanged. Battery low overrides everything, including mode `on`.
+1b. `mode == .off` ⇒ `hold=false, reason=.off`; lastActive unchanged. Off overrides herdr, background tasks and the settle window.
+2. active = `mode == .on` || herdrWorking == true || backgroundTask. Reason priority when active: forced (mode on) > herdrWorking > backgroundTask. Active ⇒ `hold=true`, `lastActive=now`.
 3. Not active, lastActive != nil and `now - lastActive < settle` ⇒ `hold=true, reason=.settling`, lastActive unchanged.
 4. Else `hold=false, reason=.idle`, lastActive unchanged.
 On AC power the charge is ignored (AC with 5% still holds when active).
@@ -90,14 +94,14 @@ Purpose: the answer `HerdrClient.snapshot()` + `workingAgentCount > 0` would giv
 ```swift
 public protocol InputSources: Sendable {
     func power() -> PowerState
-    func forced() -> Bool
+    func mode() -> Mode
     func herdrWorking() -> Bool?
     func backgroundTask() -> Bool
 }
 public struct LazyInputs: InputsProvider { public init(sources: InputSources); public func inputs() -> Inputs }
 extension Decision { public static func isBatteryLow(_ power: PowerState) -> Bool }   // rule 1; evaluate uses it
 ```
-`inputs()` calls the sources in this order and stops as soon as the outcome no longer depends on the rest: `power()`; battery low ⇒ `Inputs(forced: false, herdrWorking: nil, backgroundTask: false, power)`. Else `forced()`; true ⇒ `Inputs(forced: true, herdrWorking: nil, backgroundTask: false, power)`. Else `herdrWorking()`; `true` ⇒ `Inputs(forced: false, herdrWorking: true, backgroundTask: false, power)`. Else `backgroundTask()` ⇒ all four values as read. Each called source is called exactly once per `inputs()`; skipped sources are not called. Equivalence: for all source values, `Decision.evaluate(LazyInputs.inputs(), now, lastActive, settle)` equals `Decision.evaluate` of the eagerly read inputs.
+`inputs()` calls the sources in this order and stops as soon as the outcome no longer depends on the rest: `power()`; battery low ⇒ `Inputs(mode: .auto, herdrWorking: nil, backgroundTask: false, power)`. Else `mode()`; `.on` or `.off` ⇒ `Inputs(mode: <that mode>, herdrWorking: nil, backgroundTask: false, power)`. Else `herdrWorking()`; `true` ⇒ `Inputs(mode: .auto, herdrWorking: true, backgroundTask: false, power)`. Else `backgroundTask()` ⇒ all four values as read. Each called source is called exactly once per `inputs()`; skipped sources are not called. Equivalence: for all source values, `Decision.evaluate(LazyInputs.inputs(), now, lastActive, settle)` equals `Decision.evaluate` of the eagerly read inputs.
 
 ## 4. Background-task scan (libproc)
 ```swift
@@ -213,21 +217,94 @@ public final class Controller {
 
 ## 9. CLI (`lidwake`)
 ```swift
-public enum Command: Equatable { case run(dryRun: Bool, ticks: Int?, interval: TimeInterval), status, on, off, restore }
+public enum Command: Equatable { case run(dryRun: Bool, ticks: Int?, interval: TimeInterval), status, on, auto, off, restore }
 public enum CLIParser { public static func parse(_ args: [String]) throws -> Command }  // args exclude argv[0]
 public enum CommandError: Error, Equatable { case usage(String) }
 ```
-- `run` (default interval 30 s), options `--dry-run` (no sudo/pmset; logs intended actions), `--ticks N` (stop after N ticks; N ≥ 1), `--interval S` (0 < S ≤ 86400; finite). `status`, `on`, `off`, `restore` take no options. Empty args or unknown command/option or bad number ⇒ `.usage(message)`.
-- Usage error ⇒ message on stderr, exit status 64 (EX_USAGE).
-- Single instance: `run` and `restore` take an exclusive non-blocking `flock` on `<stateDir>/lock` (fd opened O_CLOEXEC so spawned children never inherit it; file kept, never unlinked; lock held for the process lifetime, released by the kernel on exit/crash). Lock held by another process ⇒ stderr message, exit 75, nothing read or changed. `on`/`off`/`status` do not lock. A `run --dry-run` uses its own state (`<stateDir>/dry-run/`) and its own lock there, so it never blocks or is blocked by the real agent.
-- `on` creates `<stateDir>/force`, `off` removes it (idempotent). Forced = file exists. State dir `~/.lidwake` (overridable by env `LIDWAKE_STATE_DIR`).
-- `run`: Controller loop on a DispatchSourceTimer (leeway 5 s); SIGTERM/SIGINT ⇒ `stop()` then exit 0. Provider = `LazyInputs` over the live sources: power = `PowerSource.read()`, forced = force file exists, herdr = one `HerdrWatch` on `~/.config/herdr/herdr.sock`, background task = one `TaskWatch` over `TaskFileScanner(root: /private/tmp/claude-<uid>)` with one `TaskFileEvents` on the same root whose `onChange` calls `markDirty`. If `TaskFileEvents.start()` returns false: log an error once and call `markDirty()` before every background-task read (revision 5 behaviour: a full scan whenever the input is needed). No per-tick unbounded allocations.
-- `status`: unchanged; reads every input eagerly (one `HerdrClient` snapshot, one full `TaskFileScanner` scan); no watch, no subscription, no FSEvents stream.
+- `run` (default interval 30 s), options `--dry-run` (no sudo/pmset; logs intended actions), `--ticks N` (stop after N ticks; N ≥ 1), `--interval S` (0 < S ≤ 86400; finite). `status`, `on`, `auto`, `off`, `restore` take no options. Empty args or unknown command/option or bad number ⇒ `.usage(message)`.
+- Usage error ⇒ message on stderr, exit status 64 (EX_USAGE). The usage message names every command and says what each mode does:
+  ```
+  usage: lidwake status                show what lidwake does now and why
+         lidwake on | auto | off       set the mode: on = always awake, even with the lid closed;
+                                       auto = awake while Claude Code or herdr agents work (default);
+                                       off = never keep the Mac awake
+         lidwake restore               clear SleepDisabled if lidwake set it
+         lidwake run [--dry-run] [--ticks N] [--interval SECONDS]
+  ```
+- Single instance: `run` and `restore` take an exclusive non-blocking `flock` on `<stateDir>/lock` (fd opened O_CLOEXEC so spawned children never inherit it; file kept, never unlinked; lock held for the process lifetime, released by the kernel on exit/crash). Lock held by another process ⇒ stderr message, exit 75, nothing read or changed. `on`/`auto`/`off`/`status` do not lock. A `run --dry-run` uses its own state (`<stateDir>/dry-run/`) and its own lock there, so it never blocks or is blocked by the real agent.
+- `on`, `auto`, `off`: `ModeFile(directory: stateDir).write(<mode>)` (§9b), then `notify_post(ModeFile.notificationName(directory: stateDir))`, then print `StatusReport.modeLine(<mode file read back>)` and, when `AgentProbe.isRunning(stateDir:)` is false, the "agent is not running" note line of §9c. Exit 0. Write failure ⇒ one plain-words line on stderr that names the path and the reason, e.g. `lidwake: cannot change /Users/x/.lidwake/mode: Operation not permitted` (no `Error Domain=` text), exit 1, no notification. Idempotent. State dir `~/.lidwake` (overridable by env `LIDWAKE_STATE_DIR`).
+- `run`: Controller loop on a DispatchSourceTimer (leeway 5 s); SIGTERM/SIGINT ⇒ `stop()` then exit 0. `run` (dry or not) registers with `notify_register_dispatch` for `ModeFile.notificationName(directory: stateDir)` (the base state dir, also for `--dry-run`) on the main queue; each notification runs one tick at once, exactly like a timer tick (it counts toward `--ticks`). So a mode change takes effect within about a second, not at the next 30 s check. Provider = `LazyInputs` over the live sources: power = `PowerSource.read()`, mode = `ModeFile(directory: stateDir).read().effective` (an `.invalid` reading is logged at error level, at most once until the reading is valid again), herdr = one `HerdrWatch` on `~/.config/herdr/herdr.sock`, background task = one `TaskWatch` over `TaskFileScanner(root: /private/tmp/claude-<uid>)` with one `TaskFileEvents` on the same root whose `onChange` calls `markDirty`. If `TaskFileEvents.start()` returns false: log an error once and call `markDirty()` before every background-task read (revision 5 behaviour: a full scan whenever the input is needed). No per-tick unbounded allocations.
+- `status`: reads every input eagerly (one `ModeFile.read()`, one `HerdrClient` snapshot, one full `TaskFileScanner` scan, `PowerSource.read()`, the flag, `JournalStore.inspect()`, `AgentProbe.isRunning`, `keptUnreadableCopies()`); no watch, no subscription, no FSEvents stream. It prints `StatusReport.render` (§9c) to stdout, exit 0.
 - `restore`: after taking the lock, `removeStaleTemporaryFiles()` then `load()` (§7: an unreadable journal is copied aside and loads as owned, so `restore` then clears the flag). If `pending` is `.stopped` ⇒ kill it first, then poll `state` every 10 ms for up to 2 s until `.gone` (SIGKILL and reaping are asynchronous); if `pending` is still not `.gone` ⇒ stderr "pmset still running", exit 75, nothing changed. Else only if journal owned: `setSleepDisabled(false)`; success ⇒ owned=false, exit 0; throw ⇒ owned stays true, message on stderr, exit 1. Not owned ⇒ exit 0, nothing changed.
-- `status`: prints the inputs, the flag, the journal and the decision; it never writes or deletes a file. The journal comes from `inspect()`: `.missing` prints as `Journal()`; `.unreadable` prints a journal line that contains `unreadable` and says the next `run` or `restore` keeps a copy and treats `SleepDisabled` as owned; the decision then uses lastActive = nil.
-  When `<stateDir>` holds files named `journal.json.corrupt-*`, `status` prints one more line `kept unreadable journals: <n> (<names sorted, comma-separated>)`; with none, it prints no such line. It lists names only; it never reads, moves or deletes those files. So the event stays visible after a `run` or `restore` has replaced the unreadable journal.
+- `status` never creates, writes or deletes a file (not even `lock` or `mode`). It lists `journal.json.corrupt-*` names only; it never reads, moves or deletes those files. So the event stays visible after a `run` or `restore` has replaced the unreadable journal. If listing them fails, `status` logs the error, writes `lidwake: cannot list kept unreadable journals: <error>` to stderr, and renders with an empty list.
 - Logging via `os.Logger(subsystem: "dev.lidwake", category: ...)` on state changes and errors.
 - Not supported: two non-dry `run` instances with different state directories (`LIDWAKE_STATE_DIR`). The lock is per state directory, but `SleepDisabled` is one machine-wide flag; two journals would each claim and clear it.
+
+## 9b. Mode file and agent probe (revision 7)
+```swift
+public enum ModeReading: Equatable, Sendable {
+    case set(Mode)          // the file is missing (⇒ .set(.auto)) or holds a valid mode
+    case invalid(String)    // the file exists but cannot be read or holds no valid mode; the String says why, for display
+    public var effective: Mode { get }   // .set(m) ⇒ m; .invalid ⇒ .auto
+}
+public struct ModeFile: Sendable {
+    public init(directory: URL)            // the file is <directory>/mode
+    public var url: URL { get }
+    public func read() -> ModeReading      // never throws, never creates or changes a file
+    public func write(_ mode: Mode) throws
+    public static func notificationName(directory: URL) -> String
+}
+public enum AgentProbe {
+    public static func isRunning(stateDir: URL) -> Bool
+}
+```
+- `read`: file missing ⇒ `.set(.auto)`. Content with leading and trailing whitespace and newlines removed equal to exactly `on`, `auto` or `off` (lowercase) ⇒ `.set` of that mode. Any other content (empty, other text, other case) ⇒ `.invalid`, whose text quotes at most the first 40 characters of the content. A read error other than "missing" (for example `mode` is a directory, or no read permission) ⇒ `.invalid` with the error. An invalid file counts as `auto` because that is the default; `status` shows it (§9c), so it is never silent.
+- `write(.auto)` removes the file; a missing file is success. `write(.on)` / `write(.off)` create the directory if missing, then replace the file content with `on\n` / `off\n` atomically: write a temporary file named `mode.tmp-<unique>` in the same directory, then `rename` it over `mode`. A reader at any moment sees the old or the new content, never a partial one. On a failure the temporary file is removed and the error is thrown. After any number of writes no `mode.tmp-*` file remains. Writing the current mode again leaves the same bytes (idempotent). The mode survives restarts of the agent and of the Mac.
+- `notificationName(directory:)` = `"dev.lidwake.mode:" + directory.standardizedFileURL.path`. Each state directory has its own name, so test instances with their own `LIDWAKE_STATE_DIR` never wake the real agent and the reverse.
+- `AgentProbe.isRunning`: opens `<stateDir>/lock` with `O_RDONLY | O_CLOEXEC` (never `O_CREAT`); open fails ⇒ false. Then `flock(LOCK_SH | LOCK_NB)`: fails with `EWOULDBLOCK` ⇒ true (a `run` or `restore` holds the lock); succeeds ⇒ unlock, false. Closes the fd in every case. It never creates a file. Known limits: a `restore` in progress also reports true; a `run` that tries to take its lock in the same microseconds as the probe exits 75 and launchd starts it again.
+
+## 9c. Status report (pure, revision 7)
+```swift
+public struct StatusFacts: Equatable, Sendable {
+    public var mode: ModeReading
+    public var herdrWorking: Bool?      // nil = herdr unreachable
+    public var backgroundTask: Bool
+    public var power: PowerState
+    public var sleepDisabled: Bool?     // nil = cannot read the flag
+    public var journal: JournalState    // from JournalStore.inspect()
+    public var agentRunning: Bool
+    public var keptUnreadable: [String] // journal.json.corrupt-* names, sorted
+    public init(mode: ModeReading, herdrWorking: Bool?, backgroundTask: Bool, power: PowerState, sleepDisabled: Bool?, journal: JournalState, agentRunning: Bool, keptUnreadable: [String])
+}
+public enum StatusReport {
+    public static func render(_ facts: StatusFacts, now: Date, timeZone: TimeZone) -> String
+    public static func modeLine(_ mode: ModeReading) -> String
+}
+```
+`render` evaluates `Decision.evaluate(Inputs(mode: mode.effective, herdrWorking, backgroundTask, power), now: now, lastActive: L)` with the default settle, where L = the journal's lastActive when `.valid`, else nil. Times print as `HH:mm:ss` (24 h) or `yyyy-MM-dd HH:mm:ss` in `timeZone`. The report is these lines, in this order, each ending in `\n`; `<…>` are values, `|` separates alternatives:
+
+1. `modeLine(mode)`:
+   - `.set(.on)`: `mode: on — always awake, even with the lid closed (battery below 20 % still sleeps)`
+   - `.set(.auto)`: `mode: auto — awake while Claude Code or herdr agents work, then 5 more minutes`
+   - `.set(.off)`: `mode: off — lidwake never keeps the Mac awake`
+   - `.invalid(why)`: `mode: auto — the mode file is invalid (<why>); run 'lidwake on', 'lidwake auto' or 'lidwake off' to replace it`
+2. `lidwake: keeps the Mac awake — <why>` when the outcome holds, else `lidwake: lets the Mac sleep — <why>`. `<why>` by reason: forced `mode is on`; herdrWorking `a herdr agent is working`; backgroundTask `a Claude Code background task is running`; settling `work stopped at <HH:mm:ss of A>; awake until <HH:mm:ss of A + 300 s>`, where A = the Outcome's lastActive (L after rule 0, so a time in the future prints as now); idle `no Claude Code or herdr work`; batteryLow `battery below 20 % (overrides every mode)`; off `mode is off`.
+3. `lid closed now: ` followed by: flag true ⇒ `stays awake (SleepDisabled=1, <owner>)` with owner `set by lidwake` (journal `.valid` and owned), `set outside lidwake` (`.valid` not owned, or `.missing`), `owner unknown: journal unreadable` (`.unreadable`); flag false ⇒ `sleeps (SleepDisabled=0)`; flag nil ⇒ `unknown (cannot read SleepDisabled)`.
+4. `agent: running` | `agent: not running`.
+5. Zero or more note lines, in this order, each only when its condition holds:
+   - agent not running: `note: the agent is not running, so nothing changes SleepDisabled; start it with: launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.lidwake.agent.plist`
+   - agent running, outcome holds, flag false: `note: the agent sets SleepDisabled=1 at its next check (within 30 s)`
+   - agent running, outcome does not hold, flag true, journal `.valid` owned or `.unreadable`: `note: the agent clears SleepDisabled at its next check (within 30 s)`
+   - outcome does not hold, flag true, journal `.valid` not owned or `.missing`: `note: SleepDisabled=1 was set outside lidwake, and lidwake leaves it as it is; clear it with: sudo pmset -a disablesleep 0`
+6. An empty line, then `signals (auto mode uses these):`
+7. `  herdr agents: working` | `not working` | `unreachable`
+8. `  Claude Code background task: running` | `none`
+9. `  power: AC, <n> %` | `  power: battery, <n> %`; unknown charge ⇒ `charge unknown` in place of `<n> %`.
+10. `  last activity: <yyyy-MM-dd HH:mm:ss>` from a `.valid` journal; `none` when it is nil or the journal is `.missing`; `unknown (journal unreadable)` when `.unreadable`.
+11. An empty line, then `internal:`
+12. `  journal: owned=<true|false> lastActive=<yyyy-MM-dd HH:mm:ss|none> pending=<pid N|none>` (`.missing` prints as `Journal()`), or for `.unreadable`: `  journal: unreadable (the next run or restore keeps a copy and treats SleepDisabled as owned)`
+13. `  decision: hold=<true|false> reason=<Reason rawValue>`
+14. Only when `keptUnreadable` is not empty: `  kept unreadable journals: <n> (<names comma-separated, in the given order>)`
 
 ## 10. Deliverables outside Swift
 - `support/com.lidwake.agent.plist` (LaunchAgent: `lidwake run`, KeepAlive true, RunAtLoad true).

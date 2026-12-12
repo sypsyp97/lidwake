@@ -1,45 +1,33 @@
 import Darwin
 import Foundation
 import LidwakeCore
+import notify
 import os
 
 private let log = Logger(subsystem: "dev.lidwake", category: "cli")
 
-/// `status` inputs, read eagerly: force file, one herdr snapshot, one full task scan, battery.
-struct SystemInputs: InputsProvider {
-  let forceFile: URL
-  let herdr: HerdrClient
-  let scanner: TaskFileScanner
-
-  func inputs() -> Inputs {
-    Inputs(
-      forced: FileManager.default.fileExists(atPath: forceFile.path),
-      herdrWorking: herdrWorking(),
-      backgroundTask: scanner.hasOpenTaskOutput(),
-      power: PowerSource.read())
-  }
-
-  private func herdrWorking() -> Bool? {
-    do {
-      return try HerdrSnapshot.workingAgentCount(herdr.snapshot()) > 0
-    } catch {
-      log.debug("herdr unreachable: \(String(describing: error), privacy: .public)")
-      return nil
-    }
-  }
-}
-
 /// `run` inputs: a herdr subscription and an event-gated task watch, read lazily.
 struct LiveSources: InputSources {
-  let forceFile: URL
+  let modeFile: ModeFile
   let herdr: HerdrWatch
   let tasks: TaskWatch
   /// Kept for the process lifetime; nil when the stream did not start.
   let events: TaskFileEvents?
+  /// Whether the last read logged an invalid mode file, so it is logged once per episode.
+  let invalidLogged = OSAllocatedUnfairLock(initialState: false)
 
   func power() -> PowerState { PowerSource.read() }
 
-  func forced() -> Bool { FileManager.default.fileExists(atPath: forceFile.path) }
+  func mode() -> Mode {
+    let reading = modeFile.read()
+    let why: String? = if case .invalid(let why) = reading { why } else { nil }
+    let first = invalidLogged.withLock { logged in
+      defer { logged = why != nil }
+      return why != nil && !logged
+    }
+    if first, let why { log.error("invalid mode file, using auto: \(why, privacy: .public)") }
+    return reading.effective
+  }
 
   func herdrWorking() -> Bool? { herdr.working() }
 
@@ -147,13 +135,6 @@ let herdrSocket = FileManager.default.homeDirectoryForCurrentUser
   .appendingPathComponent(".config/herdr/herdr.sock").path
 let taskRoot = URL(fileURLWithPath: "/private/tmp/claude-\(getuid())")
 
-func systemInputs(stateDir: URL) -> SystemInputs {
-  SystemInputs(
-    forceFile: stateDir.appendingPathComponent("force"),
-    herdr: HerdrClient(socketPath: herdrSocket),
-    scanner: TaskFileScanner(root: taskRoot))
-}
-
 func liveInputs(stateDir: URL) -> LazyInputs {
   let tasks = TaskWatch(scanner: TaskFileScanner(root: taskRoot))
   let events = TaskFileEvents(root: taskRoot) { tasks.markDirty() }
@@ -163,7 +144,7 @@ func liveInputs(stateDir: URL) -> LazyInputs {
   }
   return LazyInputs(
     sources: LiveSources(
-      forceFile: stateDir.appendingPathComponent("force"),
+      modeFile: ModeFile(directory: stateDir),
       herdr: HerdrWatch(socketPath: herdrSocket), tasks: tasks,
       events: started ? events : nil))
 }
@@ -193,6 +174,16 @@ func run(dryRun: Bool, ticks: Int?, interval: TimeInterval, stateDir: URL) throw
     source.resume()
     return source
   }
+  // `on`, `auto` and `off` post this name, so a mode change runs a tick at once.
+  var token: Int32 = 0
+  let name = ModeFile.notificationName(directory: stateDir)
+  let registered = notify_register_dispatch(name, &token, .main) { _ in
+    MainActor.assumeIsolated { runner.tick() }
+  }
+  if registered != NOTIFY_STATUS_OK {
+    log.error(
+      "cannot register for \(name, privacy: .public): status \(registered, privacy: .public)")
+  }
   let timer = DispatchSource.makeTimerSource(queue: .main)
   timer.schedule(deadline: .now(), repeating: interval, leeway: .seconds(5))
   timer.setEventHandler { MainActor.assumeIsolated { runner.tick() } }
@@ -203,47 +194,39 @@ func run(dryRun: Bool, ticks: Int?, interval: TimeInterval, stateDir: URL) throw
   while true { withExtendedLifetime((signals, timer)) { CFRunLoopRun() } }
 }
 
+/// Gathers every fact eagerly and prints the report. Creates no file, not even the state
+/// directory: without it there is no journal and no kept copy.
 func status(stateDir: URL) {
-  let inputs = systemInputs(stateDir: stateDir).inputs()
-  // nil = unreadable; the decision then uses lastActive = nil.
-  let journal: Journal? =
-    switch JournalStore(directory: stateDir).inspect() {
-    case .missing: Journal()
-    case .valid(let journal): journal
-    case .unreadable: nil
+  var journal = JournalState.missing
+  var kept: [String] = []
+  if FileManager.default.fileExists(atPath: stateDir.path) {
+    let store = JournalStore(directory: stateDir)
+    journal = store.inspect()
+    do {
+      kept = try store.keptUnreadableCopies()
+    } catch {
+      log.error("cannot list kept unreadable journals: \(error, privacy: .public)")
+      FileHandle.standardError.write(
+        Data("lidwake: cannot list kept unreadable journals: \(error)\n".utf8))
     }
-  let journalLine =
-    journal.map(describe)
-    ?? "unreadable (the next run or restore keeps a copy and treats SleepDisabled as owned)"
-  let outcome = Decision.evaluate(inputs, now: Date(), lastActive: journal?.lastActive)
-  let herdr = inputs.herdrWorking.map { $0 ? "working" : "not working" } ?? "unreachable"
-  let charge = inputs.power.chargePercent.map { "\($0)%" } ?? "unknown"
-  let disabled = PmsetSleepControl().isSleepDisabled().map { $0 ? "1" : "0" } ?? "unknown"
-  print(
-    """
-    forced: \(inputs.forced)
-    herdr: \(herdr)
-    background task: \(inputs.backgroundTask)
-    power: \(inputs.power.onBattery ? "battery" : "AC"), charge \(charge)
-    SleepDisabled: \(disabled)
-    journal: \(journalLine)
-    decision: hold=\(outcome.hold) reason=\(outcome.reason.rawValue)
-    """)
-  do {
-    let kept = try JournalStore(directory: stateDir).keptUnreadableCopies()
-    if !kept.isEmpty {
-      print("kept unreadable journals: \(kept.count) (\(kept.joined(separator: ", ")))")
-    }
-  } catch {
-    log.error("cannot list kept unreadable journals: \(error, privacy: .public)")
-    FileHandle.standardError.write(
-      Data("lidwake: cannot list kept unreadable journals: \(error)\n".utf8))
   }
+  let facts = StatusFacts(
+    mode: ModeFile(directory: stateDir).read(), herdrWorking: herdrWorking(),
+    backgroundTask: TaskFileScanner(root: taskRoot).hasOpenTaskOutput(),
+    power: PowerSource.read(), sleepDisabled: PmsetSleepControl().isSleepDisabled(),
+    journal: journal, agentRunning: AgentProbe.isRunning(stateDir: stateDir),
+    keptUnreadable: kept)
+  print(StatusReport.render(facts, now: Date(), timeZone: .current), terminator: "")
 }
 
-func describe(_ journal: Journal) -> String {
-  "owned=\(journal.owned) lastActive=\(journal.lastActive.map { "\($0)" } ?? "none") "
-    + "pending=\(journal.pending.map { "pid \($0.pid)" } ?? "none")"
+/// One snapshot; nil when herdr is unreachable.
+func herdrWorking() -> Bool? {
+  do {
+    return try HerdrSnapshot.workingAgentCount(HerdrClient(socketPath: herdrSocket).snapshot()) > 0
+  } catch {
+    log.debug("herdr unreachable: \(String(describing: error), privacy: .public)")
+    return nil
+  }
 }
 
 /// True once `id` is gone. A stopped child was never resumed and never ran pmset, so it is
@@ -286,18 +269,17 @@ func restore(stateDir: URL) throws {
   print("SleepDisabled=0 restored")
 }
 
-func setForced(_ on: Bool, stateDir: URL) throws {
-  let file = stateDir.appendingPathComponent("force")
-  if on {
-    try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
-    try Data().write(to: file)
-  } else {
-    do {
-      try FileManager.default.removeItem(at: file)
-    } catch CocoaError.fileNoSuchFile {
-      // Already off.
-    }
+/// Writes the mode, wakes a running agent, and prints the mode as read back.
+func setMode(_ mode: Mode, stateDir: URL) throws {
+  let file = ModeFile(directory: stateDir)
+  try file.write(mode)
+  let name = ModeFile.notificationName(directory: stateDir)
+  let posted = notify_post(name)
+  if posted != NOTIFY_STATUS_OK {
+    log.error("cannot post \(name, privacy: .public): status \(posted, privacy: .public)")
   }
+  print(StatusReport.modeLine(file.read()))
+  if !AgentProbe.isRunning(stateDir: stateDir) { print(StatusReport.agentNotRunningNote) }
 }
 
 do {
@@ -306,8 +288,9 @@ do {
   case .run(let dryRun, let ticks, let interval):
     try run(dryRun: dryRun, ticks: ticks, interval: interval, stateDir: stateDir)
   case .status: status(stateDir: stateDir)
-  case .on: try setForced(true, stateDir: stateDir)
-  case .off: try setForced(false, stateDir: stateDir)
+  case .on: try setMode(.on, stateDir: stateDir)
+  case .auto: try setMode(.auto, stateDir: stateDir)
+  case .off: try setMode(.off, stateDir: stateDir)
   case .restore: try restore(stateDir: stateDir)
   }
 } catch CommandError.usage(let message) {

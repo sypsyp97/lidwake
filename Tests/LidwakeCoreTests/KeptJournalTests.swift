@@ -59,17 +59,22 @@ extension LidwakeTests {
         private func checkStatus(in dir: URL, expecting sortedNames: [String]) throws {
             let run = try CLIProcessTests.runToEnd(["status"], stateDir: dir)
             try #require(run.exitedCleanly, "stderr: \(run.stderr)")
-            let label = "kept unreadable journals:"
-            let expected = "\(label) \(sortedNames.count) (\(sortedNames.joined(separator: ",")))"
-            var summaries = [String]()
-            for line in run.stdout.components(separatedBy: .newlines) {
-                if line.hasPrefix(label) {
-                    summaries.append(line.replacingOccurrences(of: ", ", with: ","))
-                } else {
-                    #expect(!line.contains(RecoveryFiles.copyPrefix), "Unexpected copy name in stdout: \(line)")
+            let label = "  kept unreadable journals:"
+            let output = run.stdout
+            #expect(output.hasSuffix("\n"))
+            #expect(!output.hasSuffix("\n\n"))
+            let lines = output.components(separatedBy: "\n").dropLast()
+            if sortedNames.isEmpty {
+                #expect(lines.last?.hasPrefix("  decision: ") == true)
+                #expect(!output.contains(label))
+                #expect(!output.contains(RecoveryFiles.copyPrefix))
+            } else {
+                let expected = "\(label) \(sortedNames.count) (\(sortedNames.joined(separator: ", ")))"
+                #expect(lines.last == expected)
+                for line in lines.dropLast() {
+                    #expect(!line.contains(label) && !line.contains(RecoveryFiles.copyPrefix))
                 }
             }
-            #expect(summaries == (sortedNames.isEmpty ? [] : [expected]))
         }
 
         @Test func statusOmitsLineForNearMatchAndDirectory() throws {

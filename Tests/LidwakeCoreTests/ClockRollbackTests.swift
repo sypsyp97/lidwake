@@ -6,12 +6,14 @@ extension LidwakeTests {
     @Suite struct ClockRollbackTests {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
 
-        @Test(arguments: [Reason.settling, .batteryLow, .herdrWorking, .idle])
+        @Test(arguments: [Reason.settling, .batteryLow, .herdrWorking, .idle, .off])
         func futureTimeIsCorrectedInEveryBranch(reason: Reason) {
             let inputs: Inputs
             switch reason {
             case .settling, .idle: inputs = Fixtures.idle()
             case .batteryLow: inputs = Fixtures.forced(power: Fixtures.lowBattery)
+            case .off:
+                inputs = Inputs(mode: .off, herdrWorking: true, backgroundTask: true, power: Fixtures.acPower)
             default: inputs = Fixtures.working()
             }
             let outcome = Decision.evaluate(
@@ -37,7 +39,7 @@ extension LidwakeTests {
             var rng = RecoveryRandom(seed: seed)
             for index in 0..<500 {
                 let inputs = Inputs(
-                    forced: rng.index(2) == 0, herdrWorking: [true, false, nil][rng.index(3)],
+                    mode: [Mode.on, .auto, .off][rng.index(3)], herdrWorking: [true, false, nil][rng.index(3)],
                     backgroundTask: rng.index(2) == 0,
                     power: PowerState(
                         onBattery: rng.index(2) == 0,

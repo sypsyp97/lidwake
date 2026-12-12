@@ -74,8 +74,10 @@ enum RecoveryFiles {
         let contents = try image(of: dir)
         let metadata = try stamps()
         try operation()
-        #expect(try image(of: dir) == contents)
         #expect(try stamps() == metadata)
+        // Report unexpected directories by name before attempting to read them as files.
+        try #require(try names(in: dir) == Set(contents.keys))
+        #expect(try image(of: dir) == contents)
     }
 
     /// The caller supplies a readable file. Check its mode before restoring read access,
@@ -98,7 +100,8 @@ func expectedDecision(_ inputs: Inputs, now: Date, lastActive: Date?, settle: Ti
     if inputs.power.onBattery && (inputs.power.chargePercent ?? 0) < 20 {
         return Outcome(hold: false, reason: .batteryLow, lastActive: lastActive)
     }
-    if inputs.forced { return Outcome(hold: true, reason: .forced, lastActive: now) }
+    if inputs.mode == .off { return Outcome(hold: false, reason: .off, lastActive: lastActive) }
+    if inputs.mode == .on { return Outcome(hold: true, reason: .forced, lastActive: now) }
     if inputs.herdrWorking == true { return Outcome(hold: true, reason: .herdrWorking, lastActive: now) }
     if inputs.backgroundTask { return Outcome(hold: true, reason: .backgroundTask, lastActive: now) }
     if let lastActive, now.timeIntervalSince(lastActive) < settle {

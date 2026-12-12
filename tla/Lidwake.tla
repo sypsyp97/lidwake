@@ -28,7 +28,8 @@ CONSTANTS
                 \* SPEC 8 "Known limitation".
     Mutation,   \* "none" or the name of one seeded bug (see Lidwake_bug.tla)
     Corruption, \* TRUE: journal.json can become unreadable on disk (SPEC 7)
-    CorruptWithPending \* TRUE: also while it records a pmset child (limitation)
+    CorruptWithPending, \* TRUE: also while it records a pmset child (limitation)
+    OffForGood  \* TRUE: from calm on the mode is off for good, while work may go on (SPEC rev 7)
 
 VARIABLES
     sd,          \* system flag SleepDisabled (IOPMrootDomain)
@@ -46,7 +47,7 @@ VARIABLES
     termPending, \* SIGTERM/SIGINT received, stop() not yet run
     caller,      \* which agent step is inside setSleepDisabled
     active,      \* input: forced || herdrWorking || backgroundTask
-    battLow,     \* input: battery low (overrides everything)
+    battLow,     \* input: battery low or mode off (overrides everything; SPEC 1 rules 1, 1b)
     child,       \* pmset child of the agent or of restore: "none" | "on" | "off"
     childPh,     \* "none" | "susp" (spawned suspended) | "rec" (recorded) |
                  \* "run" (resumed)
@@ -146,19 +147,22 @@ BranchCaller == IF ~hold /\ (memOwned \/ Mutation = "clearUnowned") THEN "off" E
 (* Environment                                                             *)
 (***************************************************************************)
 ToggleActive ==
-    /\ ~calm /\ active' = ~active
+    /\ (~calm \/ OffForGood) /\ active' = ~active
     /\ UNCHANGED <<jBad, sd, userSet, jOwned, jSettle, jPend, pc, memOwned, memS, memPend,
                       hold, assertHeld, termPending, caller, battLow, child,
                       childPh, childId, childRes, nextId, orphans, rpc, calm>>
 ToggleBatt ==
-    /\ battLow' = ~battLow
+    /\ ~(calm /\ OffForGood) /\ battLow' = ~battLow
     /\ UNCHANGED <<jBad, sd, userSet, jOwned, jSettle, jPend, pc, memOwned, memS, memPend,
                       hold, assertHeld, termPending, caller, active, child, childPh,
                       childId, childRes, nextId, orphans, rpc, calm>>
+\* OffForGood: work may continue after calm, but the mode is off from then on.
 BecomeCalm ==
-    /\ ~calm /\ calm' = TRUE /\ active' = FALSE
+    /\ ~calm /\ calm' = TRUE
+    /\ active' = (OffForGood /\ active)
+    /\ battLow' = (OffForGood \/ battLow)
     /\ UNCHANGED <<jBad, sd, userSet, jOwned, jSettle, jPend, pc, memOwned, memS, memPend,
-                      hold, assertHeld, termPending, caller, battLow, child,
+                      hold, assertHeld, termPending, caller, child,
                       childPh, childId, childRes, nextId, orphans, rpc>>
 UserOn ==
     /\ ~calm /\ (UserRace \/ Quiet) /\ sd' = TRUE /\ userSet' = TRUE
@@ -278,7 +282,9 @@ SQuar ==
 (***************************************************************************)
 Eval ==
     /\ pc = "idle" /\ ~termPending
-    /\ hold' = (~battLow /\ (active \/ memS > 0))
+    /\ hold' = IF Mutation = "offYieldsToActive"
+               THEN active \/ (~battLow /\ memS > 0)
+               ELSE ~battLow /\ (active \/ memS > 0)
     /\ memS' = IF battLow THEN memS
                ELSE IF active THEN (IF Mutation = "typeOverflow" THEN S + 1 ELSE S)
                ELSE IF memS > 0 THEN memS - 1 ELSE 0

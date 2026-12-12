@@ -47,41 +47,24 @@ extension LidwakeTests {
             #expect(try Data(contentsOf: nested) == original)
         }
 
-        @Test(arguments: [true, false])
-        func statusReportsForceFileAndPowerPrecedence(forced: Bool) throws {
-            let dir = try TempPaths.makeDirectory("status-force")
+        @Test(arguments: [Mode.on, .auto, .off])
+        func statusReportsModeFileOrDefault(mode: Mode) throws {
+            let dir = try TempPaths.makeDirectory("status-mode")
             defer { TempPaths.remove(dir) }
-            if forced { try Data().write(to: dir.appendingPathComponent("force")) }
+            if mode != .auto { try Data(" \t\(mode.rawValue)\n".utf8).write(to: dir.appendingPathComponent("mode")) }
+            try CLIRecoveryTests.checkStatus(in: dir, mode: .set(mode))
+        }
 
-            let before = PowerSource.read()
-            let run = try CLIProcessTests.runToEnd(["status"], stateDir: dir)
-            let after = PowerSource.read()
-            try #require(run.exitedCleanly, "stderr: \(run.stderr)")
-            let lines = run.stdout.lowercased().split(separator: "\n")
-            func field(_ name: String) throws -> String {
-                let line = try #require(lines.first { $0.hasPrefix(name + ":") }, "\(run.stdout)")
-                return line.dropFirst(name.count + 1).trimmingCharacters(in: .whitespaces)
-            }
-
-            #expect(try field("forced") == String(forced))
-            let power = try field("power").components(separatedBy: ", charge ")
-            try #require(power.count == 2)
-            try #require(["ac", "battery"].contains(power[0]))
-            let chargeText = power[1].trimmingCharacters(in: CharacterSet(charactersIn: "%"))
-            let charge = Int(chargeText)
-            if let charge {
-                try #require((0...100).contains(charge))
-            } else {
-                try #require(["unknown", "?", "none", "n/a"].contains(chargeText))
-            }
-            let reported = PowerState(onBattery: power[0] == "battery", chargePercent: charge)
-            if before == after { #expect(reported == before) }
-
-            let low = reported.onBattery && (reported.chargePercent ?? 0) < 20
-            if forced || low {
-                let decision = try field("decision").split(separator: " ")
-                #expect(decision.contains(low ? "hold=false" : "hold=true"))
-                #expect(decision.contains(low ? "reason=batterylow" : "reason=forced"))
+        @Test func freshStatusProcessSeesEachChangeAndAnInvalidFile() throws {
+            let dir = try TempPaths.makeDirectory("mode-restart")
+            defer { TempPaths.remove(dir) }
+            let file = dir.appendingPathComponent("mode")
+            try Data("maybe".utf8).write(to: file)
+            try CLIRecoveryTests.checkStatus(in: dir, mode: .invalid("maybe"))
+            for mode in [Mode.on, .off, .auto] {
+                let write = try CLIProcessTests.runToEnd([mode.rawValue], stateDir: dir)
+                try #require(write.exitedCleanly, "stderr: \(write.stderr)")
+                try CLIRecoveryTests.checkStatus(in: dir, mode: .set(mode))
             }
         }
     }

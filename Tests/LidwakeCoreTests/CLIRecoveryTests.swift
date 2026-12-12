@@ -1,59 +1,42 @@
+import Darwin
 import Foundation
 import LidwakeCore
 import Testing
 
 extension LidwakeTests {
     @Suite struct CLIRecoveryTests {
-        /// Use the inputs from the same status sample. Background work and power can change between commands.
-        func checkedStatus(in dir: URL, lastActive: Date?) throws -> String {
-            var journal = ""
-            try RecoveryFiles.checkUnchanged(in: dir) {
-                let flagBefore = PmsetSleepControl().isSleepDisabled()
+        static func checkStatus(
+            in dir: URL, mode: ModeReading = .set(.auto), lastActivity: String = "none",
+            journal: String = "owned=false lastActive=none pending=none", watching parent: URL? = nil
+        ) throws {
+            try RecoveryFiles.checkUnchanged(in: parent ?? dir) {
                 let run = try CLIProcessTests.runToEnd(["status"], stateDir: dir)
-                let flagAfter = PmsetSleepControl().isSleepDisabled()
                 try #require(run.exitedCleanly, "stderr: \(run.stderr)")
-                let lines = run.stdout.lowercased().split(separator: "\n")
-                func field(_ label: String) throws -> String {
-                    let line = try #require(lines.first { $0.hasPrefix(label + ":") }, "\(run.stdout)")
-                    return line.dropFirst(label.count + 1).trimmingCharacters(in: .whitespaces)
+                let lines = run.stdout.components(separatedBy: "\n")
+                let first = try #require(lines.first)
+                switch mode {
+                case .set(let value):
+                    #expect(first == StatusReportTests.expectedModeLine(value))
+                case .invalid(let text):
+                    #expect(first.hasPrefix("mode: auto — the mode file is invalid ("))
+                    #expect(first.contains(text))
+                    #expect(first.hasSuffix("); run 'lidwake on', 'lidwake auto' or 'lidwake off' to replace it"))
                 }
 
-                let forced = try field("forced")
-                #expect(forced == "false")
-                #expect(try field("herdr") == "unreachable")  // The CLI runner supplies an empty home.
-                let background = try #require(Bool(try field("background task")))
-                let power = try field("power")
-                let parts = power.components(separatedBy: ", charge ")
-                try #require(parts.count == 2, "\(power)")
-                try #require(["ac", "battery"].contains(parts[0]), "\(power)")
-                let chargeText = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "%"))
-                let charge = Int(chargeText)
-                if let charge {
-                    #expect((0...100).contains(charge))
-                } else {
-                    #expect(["?", "unknown", "n/a", "none"].contains(chargeText), "\(power)")
+                // The home and state directory fix these fields independently of the live inputs.
+                let prefixes = [
+                    "mode:", "agent:", "note: the agent", "signals", "  herdr agents:",
+                    "  last activity:", "internal:", "  journal:", "  kept unreadable journals:",
+                ]
+                let fields = lines.dropFirst().filter { line in
+                    line.isEmpty || prefixes.contains(where: line.hasPrefix)
                 }
-                let flag = try field("sleepdisabled")
-                let unknownFlags = ["unknown", "unreadable", "?"]
-                if flagBefore == flagAfter {
-                    if let flagBefore {
-                        #expect(flag == (flagBefore ? "1" : "0"))
-                    } else {
-                        #expect(unknownFlags.contains(flag))
-                    }
-                } else {
-                    #expect((["0", "1"] + unknownFlags).contains(flag))
-                }
-                let inputs = Inputs(
-                    forced: false, herdrWorking: nil, backgroundTask: background,
-                    power: PowerState(onBattery: parts[0] == "battery", chargePercent: charge))
-                let expected = expectedDecision(inputs, now: Date(), lastActive: lastActive, settle: Decision.defaultSettle)
-                let decision = try field("decision")
-                #expect(decision.contains("hold=\(expected.hold)"))
-                #expect(decision.contains("reason=\(expected.reason.rawValue.lowercased())"))
-                journal = try field("journal")
+                #expect(fields == [
+                    "agent: not running", StatusReportTests.stopped,
+                    "", "signals (auto mode uses these):", "  herdr agents: unreachable",
+                    "  last activity: \(lastActivity)", "", "internal:", "  journal: \(journal)", "",
+                ])
             }
-            return journal
         }
 
         @Test func statusReportsUnreadableAndLeavesAllFilesAlone() throws {
@@ -61,14 +44,9 @@ extension LidwakeTests {
             defer { TempPaths.remove(dir) }
             try RecoveryFiles.garbage.write(to: dir.appendingPathComponent(RecoveryFiles.journal))
             try Data("partial".utf8).write(to: dir.appendingPathComponent("journal.json.tmp-x"))
-            let journal = try checkedStatus(in: dir, lastActive: nil)
-            let words = Set(journal.split { !$0.isLetter }.map(String.init))
-            #expect(words.isSuperset(of: ["unreadable", "run", "restore"]), "\(journal)")
-            #expect(!words.isDisjoint(with: ["next", "will", "on"]), "\(journal)")
-            let keepsCopy = /\b(?:run|restore|and|will)\s+(?:keep|save|preserve|retain)s?\s+(?:a|the)\s+copy\b/
-            let treatsAsOwned = /\b(?:and|will|run|restore)\s+(?:treat|regard)s?\s+sleepdisabled\s+as\s+owned\b/
-            #expect(journal.contains(keepsCopy), "\(journal)")
-            #expect(journal.contains(treatsAsOwned), "\(journal)")
+            try Self.checkStatus(
+                in: dir, lastActivity: "unknown (journal unreadable)",
+                journal: "unreadable (the next run or restore keeps a copy and treats SleepDisabled as owned)")
         }
 
         @Test(arguments: [false, true])
@@ -76,15 +54,21 @@ extension LidwakeTests {
             let dir = try TempPaths.makeDirectory("status-journal")
             defer { TempPaths.remove(dir) }
             try Data("partial".utf8).write(to: dir.appendingPathComponent("journal.json.tmp-x"))
-            let time = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down) - 5)
-            let child = ProcessIdentity(pid: 1234, startTime: 9876)
-            if present {
-                try JournalStore(directory: dir).save(Journal(owned: true, lastActive: time, pending: child))
+            guard present else {
+                try Self.checkStatus(in: dir)
+                return
             }
-            let journal = try checkedStatus(in: dir, lastActive: present ? time : nil)
-            #expect(journal.contains("owned=\(present)"))
-            #expect(journal.contains("lastactive=\(present ? time.description : "none")"))
-            #expect(journal.contains("pending=\(present ? "pid \(child.pid)" : "none")"))
+            let time = Date(timeIntervalSinceReferenceDate: 0)
+            let child = ProcessIdentity(pid: 1234, startTime: 9876)
+            let saved = Journal(owned: true, lastActive: time, pending: child)
+            try JournalStore(directory: dir).save(saved)
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = .current
+            formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            let date = formatter.string(from: time)
+            try Self.checkStatus(
+                in: dir, lastActivity: date, journal: "owned=true lastActive=\(date) pending=pid 1234")
         }
 
         @Test func dryRunRecoversEvidenceAndRemovesInterruptedSave() throws {
@@ -105,20 +89,20 @@ extension LidwakeTests {
             #expect(try RecoveryFiles.names(in: dir) == ["dry-run"])
         }
 
-        @Test func onAndOffLeaveUnreadableJournalAndTemporaryFileAlone() throws {
-            let dir = try TempPaths.makeDirectory("force-corrupt")
+        @Test func modeCommandsLeaveUnreadableJournalAndTemporaryFileAlone() throws {
+            let dir = try TempPaths.makeDirectory("mode-corrupt")
             defer { TempPaths.remove(dir) }
             try RecoveryFiles.garbage.write(to: dir.appendingPathComponent(RecoveryFiles.journal))
             try Data("partial".utf8).write(to: dir.appendingPathComponent("journal.json.tmp-x"))
             let before = try RecoveryFiles.image(of: dir)
-            let on = try CLIProcessTests.runToEnd(["on"], stateDir: dir)
-            #expect(on.exitedCleanly)
-            var afterOn = try RecoveryFiles.image(of: dir)
-            #expect(afterOn.removeValue(forKey: "force") != nil)
-            #expect(afterOn == before)
-            let off = try CLIProcessTests.runToEnd(["off"], stateDir: dir)
-            #expect(off.exitedCleanly)
-            #expect(try RecoveryFiles.image(of: dir) == before)
+            for name in ["on", "off", "auto"] {
+                let run = try CLIProcessTests.runToEnd([name], stateDir: dir)
+                #expect(run.exitedCleanly, "stderr: \(run.stderr)")
+                var image = try RecoveryFiles.image(of: dir)
+                let bytes = image.removeValue(forKey: "mode")?.bytes
+                #expect(bytes == (name == "auto" ? nil : Data("\(name)\n".utf8)))
+                #expect(image == before)
+            }
         }
 
         @Test func restoreCleansStaleTemporaryFileForValidUnownedJournal() throws {

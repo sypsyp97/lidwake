@@ -1,6 +1,6 @@
 public protocol InputSources: Sendable {
   func power() -> PowerState
-  func forced() -> Bool
+  func mode() -> Mode
   func herdrWorking() -> Bool?
   func backgroundTask() -> Bool
 }
@@ -17,17 +17,18 @@ public struct LazyInputs: InputsProvider {
   public func inputs() -> Inputs {
     let power = sources.power()
     if Decision.isBatteryLow(power) {
-      return Inputs(forced: false, herdrWorking: nil, backgroundTask: false, power: power)
+      return Inputs(mode: .auto, herdrWorking: nil, backgroundTask: false, power: power)
     }
-    if sources.forced() {
-      return Inputs(forced: true, herdrWorking: nil, backgroundTask: false, power: power)
+    let mode = sources.mode()
+    if mode != .auto {
+      return Inputs(mode: mode, herdrWorking: nil, backgroundTask: false, power: power)
     }
     let herdrWorking = sources.herdrWorking()
     if herdrWorking == true {
-      return Inputs(forced: false, herdrWorking: true, backgroundTask: false, power: power)
+      return Inputs(mode: .auto, herdrWorking: true, backgroundTask: false, power: power)
     }
     return Inputs(
-      forced: false, herdrWorking: herdrWorking, backgroundTask: sources.backgroundTask(),
+      mode: .auto, herdrWorking: herdrWorking, backgroundTask: sources.backgroundTask(),
       power: power)
   }
 }

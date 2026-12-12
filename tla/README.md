@@ -69,8 +69,8 @@ launchd `KeepAlive` restarts the agent; a restart runs `start()`.
 ## Abstractions and assumptions
 
 - Time: `lastActive` is a counter of remaining settle ticks, 0..`S` (`S = 2`). Active sets it to `S`; each settling tick subtracts 1.
-- Battery low is one boolean input. It forces `hold = false` and leaves the counter unchanged (SPEC §1 rule 1).
-- `forced`, herdr and background tasks are one boolean input, `active`.
+- Battery low and mode `off` are one boolean input, `battLow`. Both force `hold = false` and leave the counter unchanged (SPEC §1 rules 1 and 1b).
+- Mode `on`, herdr and background tasks are one boolean input, `active`.
 - SIGTERM is handled between ticks, not inside a tick (SPEC §9: a dispatch source on the run loop).
 - `restore` runs only while the agent is not running. The agent does not restart while `restore` runs.
 - Journal saves and the `recorded` save do not fail.
@@ -169,6 +169,23 @@ Not modelled: the wall clock (`Decision` is pure; rule 0 is checked by property 
 SPEC 8 lets an active tick skip a save that changes only `lastActive` while the saved value is less than 150 s old. The model has no wall clock, so `HeartbeatSkip` lets the agent skip such a save on any active tick (`hold /\ memS = S`) when the readable journal already has the in-memory `owned` and `pending`, without a bound on how many saves it skips. That over-approximates the 150 s bound: every property that holds here also holds for the bounded lag. The cost of the lag is a shorter settle window after a crash, which no property constrains.
 
 New witness `HeartbeatNeverLags` (`pc = "idle" => jSettle = memS`): violated with the heartbeat (the skip is reachable), held by mutant `noHeartbeat` (the revision 5 rule).
+
+## Revision 7: mode off (2026-12-12)
+
+SPEC §1 rule 1b makes mode `off` act like battery low: `hold = false`, `lastActive` unchanged, and it wins over active work. The model already has that input (`battLow`), so the protocol does not change. What revision 7 adds is a promise the old liveness hypothesis could not check: `calm` sets `active` to false, so no run tested a release while work goes on.
+
+The new constant `OffForGood` changes only the environment. When it is TRUE, `calm` keeps `active` as it is, `active` may still toggle, and `battLow` becomes TRUE for good (the user ran `lidwake off`). All other `calm` effects stay (no failures, no crashes, no user action). With `OffForGood = FALSE` the model is the revision 6 model, state for state. The `off` group checks every property with `OffForGood = TRUE`. Mutant `offYieldsToActive` (active work beats `off`, a wrong rule order) must violate `EventuallyNoUnwantedHold`.
+
+Not modelled: the mode file itself. One CLI process writes it with `rename(2)`, so the agent reads the old or the new value; to the model that is one input change. A notification tick is one more agent step, which the model already allows at any time.
+
+## Results, revision 7 (TLC 2026.09.23, `FULL_SUITE_OK=1 ./check.sh`, 2026-12-12)
+
+All 43 runs give the expected result (exit 0). Every revision 6 group gives the same verdicts and the same distinct state counts (base 102600, limitation 216096, corrupt 262944, noHeartbeat 82920), so `OffForGood = FALSE` leaves the model unchanged.
+
+| Run | Expected | Got | States generated (distinct) | Depth |
+|---|---|---|---|---|
+| off (6 runs) | pass | pass | 599600 (102600) | 54–55 |
+| off-bug-offYieldsToActive/EventuallyNoUnwantedHold | fail | fail | 606528 (103704) | 51 |
 
 ## Results, revision 6 (TLC 2026.09.23, `FULL_SUITE_OK=1 ./check.sh`, 2026-12-07)
 

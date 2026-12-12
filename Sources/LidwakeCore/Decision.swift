@@ -10,17 +10,26 @@ public struct PowerState: Equatable, Sendable {
   }
 }
 
+/// The mode that `lidwake on | auto | off` sets (§9b).
+public enum Mode: String, Equatable, Sendable, CaseIterable {
+  /// Always awake, even with the lid closed (a low battery still sleeps).
+  case on
+  /// Awake while work is active, then for the settle window. The default.
+  case auto
+  /// Never awake.
+  case off
+}
+
 public struct Inputs: Equatable, Sendable {
-  /// Manual "on" (the force file exists).
-  public var forced: Bool
+  public var mode: Mode
   /// `nil` means herdr was unreachable.
   public var herdrWorking: Bool?
   /// A Claude Code task output file is open.
   public var backgroundTask: Bool
   public var power: PowerState
 
-  public init(forced: Bool, herdrWorking: Bool?, backgroundTask: Bool, power: PowerState) {
-    self.forced = forced
+  public init(mode: Mode, herdrWorking: Bool?, backgroundTask: Bool, power: PowerState) {
+    self.mode = mode
     self.herdrWorking = herdrWorking
     self.backgroundTask = backgroundTask
     self.power = power
@@ -28,7 +37,7 @@ public struct Inputs: Equatable, Sendable {
 }
 
 public enum Reason: String, Equatable, Sendable {
-  case forced, herdrWorking, backgroundTask, settling, idle, batteryLow
+  case forced, herdrWorking, backgroundTask, settling, idle, batteryLow, off
 }
 
 public struct Outcome: Equatable, Sendable {
@@ -56,6 +65,10 @@ public enum Decision {
     if isBatteryLow(inputs.power) {
       return Outcome(hold: false, reason: .batteryLow, lastActive: lastActive)
     }
+    // Rule 1b: off overrides herdr, background tasks and the settle window.
+    if inputs.mode == .off {
+      return Outcome(hold: false, reason: .off, lastActive: lastActive)
+    }
     if let reason = activeReason(inputs) {
       return Outcome(hold: true, reason: reason, lastActive: now)
     }
@@ -71,7 +84,7 @@ public enum Decision {
   }
 
   private static func activeReason(_ inputs: Inputs) -> Reason? {
-    if inputs.forced { return .forced }
+    if inputs.mode == .on { return .forced }
     if inputs.herdrWorking == true { return .herdrWorking }
     if inputs.backgroundTask { return .backgroundTask }
     return nil

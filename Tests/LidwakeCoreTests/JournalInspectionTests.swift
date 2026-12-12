@@ -15,7 +15,7 @@ extension LidwakeTests {
             defer { TempPaths.remove(dir) }
             let store = JournalStore(directory: dir)
             let file = dir.appendingPathComponent(RecoveryFiles.journal)
-            for name in ["journal.json.tmp-left", "journal.json.corrupt-old", "force"] {
+            for name in ["journal.json.tmp-left", "journal.json.corrupt-old", "mode", "force"] {
                 try Data(name.utf8).write(to: dir.appendingPathComponent(name))
             }
             let expected: JournalState
@@ -62,7 +62,7 @@ extension LidwakeTests {
             defer { lock.release() }
             let store = JournalStore(directory: dir)
             try store.save(Journal(owned: true))
-            for name in ["force", "unrelated", "journal.json.tmpx", "journal.json.corrupt-a"] {
+            for name in ["mode", "force", "unrelated", "journal.json.tmpx", "journal.json.corrupt-a"] {
                 try Data(name.utf8).write(to: dir.appendingPathComponent(name))
             }
             let keep = try RecoveryFiles.image(of: dir)

@@ -23,6 +23,10 @@
 #               lastActive. The witness HeartbeatNeverLags must be violated
 #               (the skip is reachable) and must hold with the revision 5 rule
 #               (mutant noHeartbeat)
+#   off         revision 7: mode off overrides active work. OffForGood = TRUE
+#               lets work go on after calm while the mode stays off; every
+#               property must hold, and the mutant offYieldsToActive (active
+#               work beats off) must fail EventuallyNoUnwantedHold
 # Exit status is 0 only when every run gives its expected result.
 set -u
 cd "$(dirname "$0")"
@@ -46,7 +50,7 @@ INVARIANTS="TypeOK NoOrphanHold AssertionIffHold"
 PROPERTIES="NeverClobberUser EventuallyRestored EventuallyNoUnwantedHold"
 status=0
 
-# mkcfg FILE USERRACE MUTATION PROPERTY [CORRUPTION [CORRUPT_WITH_PENDING]]
+# mkcfg FILE USERRACE MUTATION PROPERTY [CORRUPTION [CORRUPT_WITH_PENDING [OFF_FOR_GOOD]]]
 mkcfg() {
   {
     echo "SPECIFICATION Spec"
@@ -56,6 +60,7 @@ mkcfg() {
     echo "    Mutation = \"$3\""
     echo "    Corruption = ${5:-FALSE}"
     echo "    CorruptWithPending = ${6:-FALSE}"
+    echo "    OffForGood = ${7:-FALSE}"
     case " $INVARIANTS NeverQuarantines RestoreNeverQuarantines HeartbeatNeverLags " in
       *" $4 "*) echo "INVARIANTS $4" ;;
       *) echo "PROPERTIES $4" ;;
@@ -140,5 +145,13 @@ mkcfg "$TMP/hb-reach.cfg" FALSE none HeartbeatNeverLags
 run "heartbeat-reach/HeartbeatNeverLags" Lidwake "$TMP/hb-reach.cfg" fail HeartbeatNeverLags
 mkcfg "$TMP/hb-old.cfg" FALSE noHeartbeat HeartbeatNeverLags
 run "heartbeat-bug-noHeartbeat/HeartbeatNeverLags" Lidwake_bug "$TMP/hb-old.cfg" pass HeartbeatNeverLags
+
+echo "== off (revision 7: mode off releases while work goes on)"
+for p in $INVARIANTS $PROPERTIES; do
+  mkcfg "$TMP/off-$p.cfg" FALSE none "$p" FALSE FALSE TRUE
+  run "off/$p" Lidwake "$TMP/off-$p.cfg" pass "$p"
+done
+mkcfg "$TMP/off-bug.cfg" FALSE offYieldsToActive EventuallyNoUnwantedHold FALSE FALSE TRUE
+run "off-bug-offYieldsToActive/EventuallyNoUnwantedHold" Lidwake_bug "$TMP/off-bug.cfg" fail EventuallyNoUnwantedHold
 
 exit $status

@@ -4,7 +4,7 @@ import Testing
 
 extension LidwakeTests {
   @Suite struct LazyInputsTests {
-    private enum Source: Equatable { case power, forced, herdr, task }
+    private enum Source: Equatable { case power, mode, herdr, task }
 
     private final class Sources: InputSources, @unchecked Sendable {
       let values: Inputs
@@ -19,9 +19,9 @@ extension LidwakeTests {
         return values.power
       }
 
-      func forced() -> Bool {
-        lock.withLock { calls.append(.forced) }
-        return values.forced
+      func mode() -> Mode {
+        lock.withLock { calls.append(.mode) }
+        return values.mode
       }
 
       func herdrWorking() -> Bool? {
@@ -36,7 +36,7 @@ extension LidwakeTests {
     }
 
     @Test func batteryPredicateIgnoresACAndUsesAnExclusiveTwentyPercentBoundary() {
-      for charge: Int? in [nil, 0, 19, 20, 21, 100] {
+      for charge in [nil] + (0...100).map(Optional.some) {
         #expect(!Decision.isBatteryLow(PowerState(onBattery: false, chargePercent: charge)))
         let expected = charge.map { $0 < 20 } ?? true
         #expect(
@@ -51,13 +51,13 @@ extension LidwakeTests {
         now.addingTimeInterval(-299), now, now.addingTimeInterval(1),
       ]
       for onBattery in [false, true] {
-        for charge: Int? in [nil, 0, 19, 20, 21, 100] {
+        for charge in [nil] + (0...100).map(Optional.some) {
           let power = PowerState(onBattery: onBattery, chargePercent: charge)
-          for forced in [false, true] {
+          for mode in [Mode.on, .auto, .off] {
             for herdr: Bool? in [nil, false, true] {
               for task in [false, true] {
                 let eager = Inputs(
-                  forced: forced, herdrWorking: herdr, backgroundTask: task, power: power)
+                  mode: mode, herdrWorking: herdr, backgroundTask: task, power: power)
                 let sources = Sources(eager)
                 let provider = LazyInputs(sources: sources)
                 let (raw, calls) = expectedInputs(eager)
@@ -87,22 +87,22 @@ extension LidwakeTests {
       let power = eager.power
       if power.onBattery && (power.chargePercent.map { $0 < 20 } ?? true) {
         return (
-          Inputs(forced: false, herdrWorking: nil, backgroundTask: false, power: power), [.power]
+          Inputs(mode: .auto, herdrWorking: nil, backgroundTask: false, power: power), [.power]
         )
       }
-      if eager.forced {
+      if eager.mode != .auto {
         return (
-          Inputs(forced: true, herdrWorking: nil, backgroundTask: false, power: power),
-          [.power, .forced]
+          Inputs(mode: eager.mode, herdrWorking: nil, backgroundTask: false, power: power),
+          [.power, .mode]
         )
       }
       if eager.herdrWorking == true {
         return (
-          Inputs(forced: false, herdrWorking: true, backgroundTask: false, power: power),
-          [.power, .forced, .herdr]
+          Inputs(mode: .auto, herdrWorking: true, backgroundTask: false, power: power),
+          [.power, .mode, .herdr]
         )
       }
-      return (eager, [.power, .forced, .herdr, .task])
+      return (eager, [.power, .mode, .herdr, .task])
     }
   }
 }

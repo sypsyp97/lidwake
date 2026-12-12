@@ -39,8 +39,13 @@ extension LidwakeTests {
             let stateDir: URL
             private let outURL: URL
             private let errURL: URL
+            private var terminal: FileHandle?
+            private var captured = Data()
 
-            init(_ args: [String], stateDir: URL, environment: [String: String] = [:]) throws {
+            init(
+                _ args: [String], stateDir: URL, environment: [String: String] = [:],
+                liveTicks: Bool = false
+            ) throws {
                 self.stateDir = stateDir
                 let logs = try TempPaths.makeDirectory("cli-logs")
                 outURL = logs.appendingPathComponent("stdout")
@@ -64,7 +69,18 @@ extension LidwakeTests {
                     try? out.close()
                     try? err.close()
                 }
-                process.standardOutput = out
+                if liveTicks {
+                    // A terminal lets the test observe each complete line before the child exits.
+                    var master: Int32 = -1
+                    var slave: Int32 = -1
+                    try #require(openpty(&master, &slave, nil, nil, nil) == 0)
+                    terminal = FileHandle(fileDescriptor: master, closeOnDealloc: true)
+                    process.standardOutput = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
+                    try #require(fcntl(master, F_SETFL, O_NONBLOCK) == 0)
+                    try #require(fcntl(master, F_SETFD, FD_CLOEXEC) == 0)
+                } else {
+                    process.standardOutput = out
+                }
                 process.standardError = err
                 try process.run()
             }
@@ -91,7 +107,21 @@ extension LidwakeTests {
             }
 
             var stderr: String { (try? String(contentsOf: errURL, encoding: .utf8)) ?? "" }
-            var stdout: String { (try? String(contentsOf: outURL, encoding: .utf8)) ?? "" }
+            var stdout: String {
+                guard let terminal else { return (try? String(contentsOf: outURL, encoding: .utf8)) ?? "" }
+                var bytes = [UInt8](repeating: 0, count: 4096)
+                while true {
+                    let count = read(terminal.fileDescriptor, &bytes, 4096)
+                    if count <= 0 { break }
+                    captured.append(contentsOf: bytes.prefix(count))
+                }
+                return String(decoding: captured, as: UTF8.self)
+            }
+
+            var ticks: [String] {
+                stdout.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+                    .dropLast().filter { $0.hasPrefix("tick ") }.map(String.init)
+            }
 
             /// True iff the process exited normally (not by a signal) with status 0.
             var exitedCleanly: Bool {
@@ -101,14 +131,16 @@ extension LidwakeTests {
 
         /// Runs `lidwake args` to completion with a fresh or given state dir.
         @discardableResult
-        static func runToEnd(_ args: [String], stateDir: URL, timeout: TimeInterval = 10) throws -> Run {
-            let run = try Run(args, stateDir: stateDir)
+        static func runToEnd(
+            _ args: [String], stateDir: URL, timeout: TimeInterval = 10, environment: [String: String] = [:]
+        ) throws -> Run {
+            let run = try Run(args, stateDir: stateDir, environment: environment)
             let finished = run.wait(seconds: timeout)
             #expect(finished, "lidwake \(args.joined(separator: " ")) did not exit within \(timeout) s")
             return run
         }
 
-        static func forceFile(_ dir: URL) -> String { dir.appendingPathComponent("force").path }
+        static func modeFile(_ dir: URL) -> URL { dir.appendingPathComponent("mode") }
 
         static func lockFile(_ dir: URL) -> URL { dir.appendingPathComponent("lock") }
         static func dryRunLockFile(_ dir: URL) -> URL {
@@ -156,21 +188,13 @@ extension LidwakeTests {
             return errno == EWOULDBLOCK
         }
 
-        /// Starts `run --dry-run --interval 0.05` (no `--ticks`) and waits until it has created its lock file
-        /// and is still running. The lock file is not probed while the process may still be taking it.
+        /// The first complete tick proves that the child has installed its signal handlers.
         static func startLongDryRun(stateDir: URL) throws -> Run {
-            let run = try Run(["run", "--dry-run", "--interval", "0.05"], stateDir: stateDir)
+            let run = try Run(["run", "--dry-run", "--interval", "0.05"], stateDir: stateDir, liveTicks: true)
+            try #require(eventually { !run.ticks.isEmpty || !run.process.isRunning }, "No tick: \(run.stderr)")
+            try #require(run.process.isRunning, "Unbounded dry run exited: \(run.stderr)")
             let lock = dryRunLockFile(stateDir)
-            try #require(
-                eventually { FileManager.default.fileExists(atPath: lock.path) || !run.process.isRunning },
-                "dry run created no \(lock.path) within 5 s")
-            usleep(300_000)
-            try #require(
-                run.process.isRunning,
-                "dry run without --ticks exited (status \(run.process.terminationStatus)); stderr: \(run.stderr)")
-            try #require(
-                FileManager.default.fileExists(atPath: lock.path),
-                "dry run created no \(lock.path); stderr: \(run.stderr)")
+            try #require(FileManager.default.fileExists(atPath: lock.path), "Missing \(lock.path)")
             return run
         }
 
@@ -186,33 +210,33 @@ extension LidwakeTests {
             _ = try Self.executableURL()
         }
 
-        @Test func onCreatesForceFile() throws {
+        @Test func onWritesModeFile() throws {
             let dir = try TempPaths.makeDirectory("cli-state")
             defer { TempPaths.remove(dir) }
             let run = try Self.runToEnd(["on"], stateDir: dir)
             #expect(run.exitedCleanly, "stderr: \(run.stderr)")
-            #expect(FileManager.default.fileExists(atPath: Self.forceFile(dir)))
+            #expect(try Data(contentsOf: Self.modeFile(dir)) == Data("on\n".utf8))
         }
 
-        @Test func offRemovesForceFile() throws {
+        @Test func offReplacesOnWithOff() throws {
             let dir = try TempPaths.makeDirectory("cli-state")
             defer { TempPaths.remove(dir) }
             let on = try Self.runToEnd(["on"], stateDir: dir)
             #expect(on.exitedCleanly, "stderr: \(on.stderr)")
-            #expect(FileManager.default.fileExists(atPath: Self.forceFile(dir)))
+            #expect(try Data(contentsOf: Self.modeFile(dir)) == Data("on\n".utf8))
             let off = try Self.runToEnd(["off"], stateDir: dir)
             #expect(off.exitedCleanly, "stderr: \(off.stderr)")
-            #expect(!FileManager.default.fileExists(atPath: Self.forceFile(dir)))
+            #expect(try Data(contentsOf: Self.modeFile(dir)) == Data("off\n".utf8))
         }
 
         @Test func offTwiceIsIdempotent() throws {
             let dir = try TempPaths.makeDirectory("cli-state")
             defer { TempPaths.remove(dir) }
-            try Data("x".utf8).write(to: URL(fileURLWithPath: Self.forceFile(dir)))
+            try Data("x".utf8).write(to: Self.modeFile(dir))
             for _ in 0..<2 {
                 let off = try Self.runToEnd(["off"], stateDir: dir)
                 #expect(off.exitedCleanly, "stderr: \(off.stderr)")
-                #expect(!FileManager.default.fileExists(atPath: Self.forceFile(dir)))
+                #expect(try Data(contentsOf: Self.modeFile(dir)) == Data("off\n".utf8))
             }
         }
 
@@ -228,10 +252,7 @@ extension LidwakeTests {
         func signalStopsDryRunCleanly(signal: Int32) throws {
             let dir = try TempPaths.makeDirectory("cli-state")
             defer { TempPaths.remove(dir) }
-            let run = try Run(["run", "--dry-run", "--interval", "0.05"], stateDir: dir)
-            // Give the process time to install its signal handling and run a few ticks.
-            usleep(1_000_000)
-            #expect(run.process.isRunning, "run without --ticks exited on its own; stderr: \(run.stderr)")
+            let run = try Self.startLongDryRun(stateDir: dir)
             kill(run.process.processIdentifier, signal)
             let finished = run.wait(seconds: 5)
             #expect(finished, "did not exit within 5 s after signal \(signal)")
@@ -395,33 +416,51 @@ extension LidwakeTests {
             #expect(next.exitedCleanly, "status \(next.process.terminationStatus), stderr: \(next.stderr)")
         }
 
-        @Test func onOffStatusIgnoreHeldLocks() throws {
+        @Test(arguments: [(true, false), (false, true), (false, false), (true, true)])
+        func modeCommandsAndStatusProbeOnlyTheAgentLock(agentHeld: Bool, dryHeld: Bool) throws {
             let dir = try TempPaths.makeDirectory("cli-state")
             defer { TempPaths.remove(dir) }
-            // `status` has no specified exit status: compare it with an unlocked run in the same state.
-            let baseline = try Self.runToEnd(["status"], stateDir: dir)
-            #expect(baseline.process.terminationReason == .exit)
+            let agentLock = agentHeld ? try HeldLock(Self.lockFile(dir)) : nil
+            defer { agentLock?.release() }
+            let dryLock = dryHeld ? try HeldLock(Self.dryRunLockFile(dir)) : nil
+            defer { dryLock?.release() }
 
-            let realLock = try HeldLock(Self.lockFile(dir))
-            let dryLock = try HeldLock(Self.dryRunLockFile(dir))
-            defer {
-                realLock.release()
-                dryLock.release()
+            let note = agentHeld ? "" : StatusReportTests.stopped + "\n"
+            let agent = agentHeld ? "agent: running" : "agent: not running"
+            for mode in [Mode.on, .auto, .off] {
+                let line = StatusReportTests.expectedModeLine(mode)
+                let set = try Self.runToEnd([mode.rawValue], stateDir: dir)
+                #expect(set.exitedCleanly, "stderr: \(set.stderr)")
+                #expect(set.stdout == line + "\n" + note)
+                if mode == .auto {
+                    #expect(!FileManager.default.fileExists(atPath: Self.modeFile(dir).path))
+                } else {
+                    #expect(try Data(contentsOf: Self.modeFile(dir)) == Data("\(mode.rawValue)\n".utf8))
+                }
+                let status = try Self.runToEnd(["status"], stateDir: dir)
+                #expect(status.exitedCleanly, "stderr: \(status.stderr)")
+                let lines = status.stdout.components(separatedBy: "\n")
+                #expect(lines.first == line)
+                #expect(lines.filter { $0.hasPrefix("agent:") } == [agent])
+                let notes = lines.filter { $0.hasPrefix("note: the agent is not running") }
+                #expect(notes == (agentHeld ? [] : [StatusReportTests.stopped]))
+                #expect(Self.isLockedElsewhere(Self.lockFile(dir)) == agentHeld)
+                #expect(Self.isLockedElsewhere(Self.dryRunLockFile(dir)) == dryHeld)
             }
-            let on = try Self.runToEnd(["on"], stateDir: dir)
-            #expect(on.exitedCleanly, "status \(on.process.terminationStatus), stderr: \(on.stderr)")
-            #expect(FileManager.default.fileExists(atPath: Self.forceFile(dir)))
+        }
 
-            let status = try Self.runToEnd(["status"], stateDir: dir)
-            #expect(status.process.terminationReason == .exit)
-            #expect(status.process.terminationStatus != 75, "stderr: \(status.stderr)")
-            #expect(
-                status.process.terminationStatus == baseline.process.terminationStatus,
-                "status with locks held: \(status.process.terminationStatus), without: \(baseline.process.terminationStatus)")
-
-            let off = try Self.runToEnd(["off"], stateDir: dir)
-            #expect(off.exitedCleanly, "status \(off.process.terminationStatus), stderr: \(off.stderr)")
-            #expect(!FileManager.default.fileExists(atPath: Self.forceFile(dir)))
+        @Test(arguments: [Mode.on, .auto, .off])
+        func modeCommandAndStatusReportStoppedAfterLockRelease(mode: Mode) throws {
+            let dir = try TempPaths.makeDirectory("cli-released")
+            defer { TempPaths.remove(dir) }
+            let lock = Self.lockFile(dir)
+            try HeldLock(lock).release()
+            try #require(FileManager.default.fileExists(atPath: lock.path))
+            let run = try Self.runToEnd([mode.rawValue], stateDir: dir)
+            #expect(run.exitedCleanly, "stderr: \(run.stderr)")
+            #expect(run.stdout == StatusReportTests.expectedModeLine(mode) + "\n" + StatusReportTests.stopped + "\n")
+            try #require(FileManager.default.fileExists(atPath: lock.path))
+            try CLIRecoveryTests.checkStatus(in: dir, mode: .set(mode))
         }
 
         @Test func dryRunIgnoresRealAgentLock() throws {
@@ -449,7 +488,7 @@ extension LidwakeTests {
             let run = try Self.runToEnd(["frobnicate"], stateDir: dir)
             #expect(run.process.terminationReason == .exit)
             #expect(run.process.terminationStatus == 64)
-            #expect(!run.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            #expect(run.stderr.contains(CLIParserTests.usage), "stderr: \(run.stderr)")
         }
     }
 }

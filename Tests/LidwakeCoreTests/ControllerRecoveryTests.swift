@@ -85,7 +85,7 @@ extension LidwakeTests {
             let crashed = try Rig(sleepState: true, journal: saved)
             defer { crashed.cleanup() }
             for rig in [clean, crashed] {
-                for name in ["force", "lock", "journal.json.tmpx", "journal.json.corrupt-old", "other"] {
+                for name in ["mode", "force", "lock", "journal.json.tmpx", "journal.json.corrupt-old", "other"] {
                     try Data(name.utf8).write(to: rig.dir.appendingPathComponent(name))
                 }
             }

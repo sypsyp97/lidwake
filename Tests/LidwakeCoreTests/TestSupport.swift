@@ -504,14 +504,14 @@ enum Fixtures {
     static let lowBattery = PowerState(onBattery: true, chargePercent: 10)
 
     static func idle(power: PowerState = acPower) -> Inputs {
-        Inputs(forced: false, herdrWorking: false, backgroundTask: false, power: power)
+        Inputs(mode: .auto, herdrWorking: false, backgroundTask: false, power: power)
     }
 
     static func working(power: PowerState = acPower) -> Inputs {
-        Inputs(forced: false, herdrWorking: true, backgroundTask: false, power: power)
+        Inputs(mode: .auto, herdrWorking: true, backgroundTask: false, power: power)
     }
 
     static func forced(power: PowerState = acPower) -> Inputs {
-        Inputs(forced: true, herdrWorking: false, backgroundTask: false, power: power)
+        Inputs(mode: .on, herdrWorking: false, backgroundTask: false, power: power)
     }
 }

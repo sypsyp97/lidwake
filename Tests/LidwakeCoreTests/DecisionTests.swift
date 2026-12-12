@@ -14,7 +14,7 @@ extension LidwakeTests {
         }
 
         @Test func noActivityAndNoHistoryIsIdle() {
-            let inputs = Inputs(forced: false, herdrWorking: false, backgroundTask: false, power: Self.ac)
+            let inputs = Inputs(mode: .auto, herdrWorking: false, backgroundTask: false, power: Self.ac)
             let out = Decision.evaluate(inputs, now: Self.now, lastActive: nil)
             #expect(out.hold == false)
             #expect(out.reason == .idle)
@@ -22,7 +22,7 @@ extension LidwakeTests {
         }
 
         @Test func herdrUnreachableAloneIsNotActive() {
-            let inputs = Inputs(forced: false, herdrWorking: nil, backgroundTask: false, power: Self.ac)
+            let inputs = Inputs(mode: .auto, herdrWorking: nil, backgroundTask: false, power: Self.ac)
             let out = Decision.evaluate(inputs, now: Self.now, lastActive: nil)
             #expect(out.hold == false)
             #expect(out.reason == .idle)
@@ -32,27 +32,51 @@ extension LidwakeTests {
         @Test(
             "active sources hold, set lastActive=now, and follow priority forced > herdrWorking > backgroundTask",
             arguments: [
-                (true, false, false, Reason.forced),
-                (true, true, true, Reason.forced),
-                (true, nil, true, Reason.forced),
-                (true, nil, false, Reason.forced),
-                (false, true, false, Reason.herdrWorking),
-                (false, true, true, Reason.herdrWorking),
-                (false, false, true, Reason.backgroundTask),
-                (false, nil, true, Reason.backgroundTask),
-            ] as [(Bool, Bool?, Bool, Reason)]
+                (.on, false, false, Reason.forced),
+                (.on, true, true, Reason.forced),
+                (.on, nil, true, Reason.forced),
+                (.on, nil, false, Reason.forced),
+                (.auto, true, false, Reason.herdrWorking),
+                (.auto, true, true, Reason.herdrWorking),
+                (.auto, false, true, Reason.backgroundTask),
+                (.auto, nil, true, Reason.backgroundTask),
+            ] as [(Mode, Bool?, Bool, Reason)]
         )
-        func activeReasonPriority(forced: Bool, herdr: Bool?, background: Bool, expected: Reason) {
-            let inputs = Inputs(forced: forced, herdrWorking: herdr, backgroundTask: background, power: Self.ac)
-            let earlier = Self.now.addingTimeInterval(-1000)
-            let out = Decision.evaluate(inputs, now: Self.now, lastActive: earlier)
-            #expect(out.hold == true)
-            #expect(out.reason == expected)
-            #expect(out.lastActive == Self.now)
+        func activeReasonPriority(mode: Mode, herdr: Bool?, background: Bool, expected: Reason) {
+            let inputs = Inputs(mode: mode, herdrWorking: herdr, backgroundTask: background, power: Self.ac)
+            for age: TimeInterval in [10, 1000] {
+                let earlier = Self.now.addingTimeInterval(-age)
+                let out = Decision.evaluate(inputs, now: Self.now, lastActive: earlier)
+                #expect(out == Outcome(hold: true, reason: expected, lastActive: Self.now))
+            }
+        }
+
+        @Test func offSuppressesWorkAndSettlingWithoutRefreshingHistory() {
+            for agent: Bool? in [nil, false, true] {
+                for task in [false, true] {
+                    let inputs = Inputs(mode: .off, herdrWorking: agent, backgroundTask: task, power: Self.ac)
+                    for last in [nil, Self.now.addingTimeInterval(-10), Self.now.addingTimeInterval(-301)] {
+                        let outcome = Decision.evaluate(inputs, now: Self.now, lastActive: last)
+                        #expect(outcome == Outcome(hold: false, reason: .off, lastActive: last))
+                    }
+                }
+            }
+        }
+
+        @Test func lowBatteryOverridesBothManualModesAndPreservesHistory() {
+            let last = Self.now.addingTimeInterval(-10)
+            for mode in [Mode.off, .on] {
+                for charge: Int? in [nil, 19] {
+                    let low = PowerState(onBattery: true, chargePercent: charge)
+                    let inputs = Inputs(mode: mode, herdrWorking: true, backgroundTask: true, power: low)
+                    let result = Decision.evaluate(inputs, now: Self.now, lastActive: last)
+                    #expect(result == Outcome(hold: false, reason: .batteryLow, lastActive: last))
+                }
+            }
         }
 
         @Test func activeWithoutHistorySetsLastActive() {
-            let inputs = Inputs(forced: false, herdrWorking: false, backgroundTask: true, power: Self.ac)
+            let inputs = Inputs(mode: .auto, herdrWorking: false, backgroundTask: true, power: Self.ac)
             let out = Decision.evaluate(inputs, now: Self.now, lastActive: nil)
             #expect(out.hold == true)
             #expect(out.lastActive == Self.now)
@@ -63,7 +87,7 @@ extension LidwakeTests {
             arguments: [0.0, 1.0, 299.0, 299.999, -5.0]
         )
         func settlingInsideWindow(elapsed: TimeInterval) {
-            let inputs = Inputs(forced: false, herdrWorking: false, backgroundTask: false, power: Self.ac)
+            let inputs = Inputs(mode: .auto, herdrWorking: false, backgroundTask: false, power: Self.ac)
             let last = Self.now.addingTimeInterval(-elapsed)
             let out = Decision.evaluate(inputs, now: Self.now, lastActive: last)
             #expect(out.hold == true)
@@ -76,7 +100,7 @@ extension LidwakeTests {
             arguments: [300.0, 300.001, 301.0, 10_000.0]
         )
         func idleAtOrAfterWindow(elapsed: TimeInterval) {
-            let inputs = Inputs(forced: false, herdrWorking: nil, backgroundTask: false, power: Self.ac)
+            let inputs = Inputs(mode: .auto, herdrWorking: nil, backgroundTask: false, power: Self.ac)
             let last = Self.now.addingTimeInterval(-elapsed)
             let out = Decision.evaluate(inputs, now: Self.now, lastActive: last)
             #expect(out.hold == false)
@@ -85,7 +109,7 @@ extension LidwakeTests {
         }
 
         @Test func customSettleIsHonoured() {
-            let inputs = Inputs(forced: false, herdrWorking: false, backgroundTask: false, power: Self.ac)
+            let inputs = Inputs(mode: .auto, herdrWorking: false, backgroundTask: false, power: Self.ac)
             let inside = Decision.evaluate(
                 inputs, now: Self.now, lastActive: Self.now.addingTimeInterval(-9.5), settle: 10)
             #expect(inside.hold == true)
@@ -102,34 +126,34 @@ extension LidwakeTests {
         struct PowerCase: Sendable, CustomTestStringConvertible {
             var onBattery: Bool
             var charge: Int?
-            var forced: Bool
+            var mode: Mode
             var herdr: Bool?
             var background: Bool
             var hold: Bool
             var reason: Reason
             var testDescription: String {
-                "battery=\(onBattery) charge=\(charge.map(String.init) ?? "nil") forced=\(forced) herdr=\(String(describing: herdr)) bg=\(background) ⇒ \(reason)"
+                "battery=\(onBattery) charge=\(charge.map(String.init) ?? "nil") mode=\(mode) herdr=\(String(describing: herdr)) bg=\(background) ⇒ \(reason)"
             }
         }
 
         @Test(
             "battery-low threshold and AC ignoring charge",
             arguments: [
-                PowerCase(onBattery: true, charge: nil, forced: true, herdr: true, background: true, hold: false, reason: .batteryLow),
-                PowerCase(onBattery: true, charge: 19, forced: true, herdr: false, background: false, hold: false, reason: .batteryLow),
-                PowerCase(onBattery: true, charge: 0, forced: false, herdr: true, background: false, hold: false, reason: .batteryLow),
-                PowerCase(onBattery: true, charge: 19, forced: false, herdr: false, background: false, hold: false, reason: .batteryLow),
-                PowerCase(onBattery: true, charge: 20, forced: true, herdr: false, background: false, hold: true, reason: .forced),
-                PowerCase(onBattery: true, charge: 20, forced: false, herdr: false, background: false, hold: false, reason: .idle),
-                PowerCase(onBattery: true, charge: 100, forced: false, herdr: false, background: true, hold: true, reason: .backgroundTask),
-                PowerCase(onBattery: false, charge: 5, forced: true, herdr: false, background: false, hold: true, reason: .forced),
-                PowerCase(onBattery: false, charge: 0, forced: false, herdr: false, background: true, hold: true, reason: .backgroundTask),
-                PowerCase(onBattery: false, charge: nil, forced: false, herdr: true, background: false, hold: true, reason: .herdrWorking),
+                PowerCase(onBattery: true, charge: nil, mode: .on, herdr: true, background: true, hold: false, reason: .batteryLow),
+                PowerCase(onBattery: true, charge: 19, mode: .on, herdr: false, background: false, hold: false, reason: .batteryLow),
+                PowerCase(onBattery: true, charge: 0, mode: .auto, herdr: true, background: false, hold: false, reason: .batteryLow),
+                PowerCase(onBattery: true, charge: 19, mode: .auto, herdr: false, background: false, hold: false, reason: .batteryLow),
+                PowerCase(onBattery: true, charge: 20, mode: .on, herdr: false, background: false, hold: true, reason: .forced),
+                PowerCase(onBattery: true, charge: 20, mode: .auto, herdr: false, background: false, hold: false, reason: .idle),
+                PowerCase(onBattery: true, charge: 100, mode: .auto, herdr: false, background: true, hold: true, reason: .backgroundTask),
+                PowerCase(onBattery: false, charge: 5, mode: .on, herdr: false, background: false, hold: true, reason: .forced),
+                PowerCase(onBattery: false, charge: 0, mode: .auto, herdr: false, background: true, hold: true, reason: .backgroundTask),
+                PowerCase(onBattery: false, charge: nil, mode: .auto, herdr: true, background: false, hold: true, reason: .herdrWorking),
             ]
         )
         func powerRules(_ c: PowerCase) {
             let inputs = Inputs(
-                forced: c.forced, herdrWorking: c.herdr, backgroundTask: c.background,
+                mode: c.mode, herdrWorking: c.herdr, backgroundTask: c.background,
                 power: PowerState(onBattery: c.onBattery, chargePercent: c.charge))
             let out = Decision.evaluate(inputs, now: Self.now, lastActive: nil)
             #expect(out.hold == c.hold)
@@ -138,7 +162,7 @@ extension LidwakeTests {
 
         @Test func batteryLowOverridesSettlingAndKeepsLastActive() {
             let inputs = Inputs(
-                forced: false, herdrWorking: false, backgroundTask: false,
+                mode: .auto, herdrWorking: false, backgroundTask: false,
                 power: PowerState(onBattery: true, chargePercent: 5))
             let last = Self.now.addingTimeInterval(-10)
             let out = Decision.evaluate(inputs, now: Self.now, lastActive: last)
@@ -149,7 +173,7 @@ extension LidwakeTests {
 
         @Test func batteryLowWhileActiveDoesNotUpdateLastActive() {
             let inputs = Inputs(
-                forced: true, herdrWorking: true, backgroundTask: true,
+                mode: .on, herdrWorking: true, backgroundTask: true,
                 power: PowerState(onBattery: true, chargePercent: nil))
             let last = Self.now.addingTimeInterval(-1000)
             let withHistory = Decision.evaluate(inputs, now: Self.now, lastActive: last)
@@ -162,8 +186,8 @@ extension LidwakeTests {
 
         @Test func lastActiveUpdatesOnlyWhenActive() {
             let last = Self.now.addingTimeInterval(-50)
-            let idle = Inputs(forced: false, herdrWorking: false, backgroundTask: false, power: Self.ac)
-            let active = Inputs(forced: false, herdrWorking: true, backgroundTask: false, power: Self.ac)
+            let idle = Inputs(mode: .auto, herdrWorking: false, backgroundTask: false, power: Self.ac)
+            let active = Inputs(mode: .auto, herdrWorking: true, backgroundTask: false, power: Self.ac)
             #expect(Decision.evaluate(idle, now: Self.now, lastActive: last).lastActive == last)
             #expect(Decision.evaluate(active, now: Self.now, lastActive: last).lastActive == Self.now)
         }

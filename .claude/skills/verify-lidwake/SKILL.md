@@ -16,7 +16,7 @@ LW() { LIDWAKE_STATE_DIR="$ISO/state" CFFIXED_USER_HOME="$ISO/home" "$PWD/.build
 # cleanup: case $ISO in /tmp/verify.*) rm -rf "$ISO";; *) echo refuse;; esac
 ```
 
-`CFFIXED_USER_HOME` moves the herdr socket path, so herdr reads as unreachable. `LIDWAKE_STATE_DIR` moves journal, lock and force file.
+`CFFIXED_USER_HOME` moves the herdr socket path, so herdr reads as unreachable. `LIDWAKE_STATE_DIR` moves journal, lock and mode file, and the mode notification name (`dev.lidwake.mode:<state dir>`), so an isolated `on` never wakes the installed agent.
 
 ## Doctor
 `LIDWAKE_STATE_DIR="$ISO/state" CFFIXED_USER_HOME="$ISO/home" .claude/skills/verify-lidwake/doctor.sh` prints, and exits 1 on any FAIL:
@@ -29,9 +29,9 @@ LW() { LIDWAKE_STATE_DIR="$ISO/state" CFFIXED_USER_HOME="$ISO/home" "$PWD/.build
 ## Command surface
 | category | command | evidence |
 |---|---|---|
-| inspect | `LW status` | stdout lines `journal:` and `decision:`; state dir unchanged |
+| inspect | `LW status` | stdout lines `mode:`, `lidwake:`, `lid closed now:`, `agent:`, `  journal:`, `  decision:`; state dir unchanged (a missing one stays missing) |
 | drive | `LW run --dry-run --ticks N --interval 0.05` | stdout `tick k: hold=… reason=…`; files in `$ISO/state/dry-run/` |
-| drive | `LW on` / `LW off` | `$ISO/state/force` exists / absent |
+| drive | `LW on` / `LW auto` / `LW off` | `$ISO/state/mode` holds `on\n` / is absent / holds `off\n`; stdout `mode: …` line; a running `LW run --dry-run` ticks at once |
 | drive, needs sudo | `LW restore` | only with `owned=false` (no pmset); owned or unreadable journal runs real `sudo pmset` ⇒ not driven |
 
 ## Proof bar

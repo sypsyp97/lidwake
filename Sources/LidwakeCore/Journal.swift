@@ -87,13 +87,8 @@ public struct JournalStore: Sendable {
   /// Writes a uniquely named temporary file, fsyncs it, and renames it over the journal,
   /// so readers see either the old or the new journal. A failed save removes the temp file.
   public func save(_ j: Journal) throws {
-    let temp = directory.appendingPathComponent(Self.temporaryPrefix + UUID().uuidString).path
-    try writeNew(temp, JSONEncoder().encode(j))
-    guard rename(temp, file.path) == 0 else {
-      let error = POSIXError.current()
-      unlink(temp)
-      throw error
-    }
+    try replaceFile(
+      file, temporaryPrefix: Self.temporaryPrefix, with: JSONEncoder().encode(j))
   }
 
   /// Deletes the temporary files that a crash between create and rename in `save` left
@@ -152,21 +147,35 @@ public struct JournalStore: Sendable {
     try writeNew(copy, data)
     return copy
   }
+}
 
-  /// Creates `path` (fails if it exists), writes `data` and fsyncs it. A failed write
-  /// removes the file.
-  private func writeNew(_ path: String, _ data: Data) throws {
-    let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-    guard fd >= 0 else { throw POSIXError.current() }
-    do {
-      let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-      try handle.write(contentsOf: data)
-      try handle.synchronize()
-      try handle.close()
-    } catch {
-      unlink(path)
-      throw error
-    }
+/// Writes `data` to a new file `<temporaryPrefix><UUID>` next to `target`, fsyncs it and
+/// renames it over `target`, so a reader sees the old or the new content, never a partial
+/// one. On any failure the temporary file is removed and the error is thrown.
+func replaceFile(_ target: URL, temporaryPrefix: String, with data: Data) throws {
+  let temp = target.deletingLastPathComponent()
+    .appendingPathComponent(temporaryPrefix + UUID().uuidString).path
+  try writeNew(temp, data)
+  guard rename(temp, target.path) == 0 else {
+    let error = POSIXError.current()
+    unlink(temp)
+    throw error
+  }
+}
+
+/// Creates `path` (fails if it exists), writes `data` and fsyncs it. A failed write
+/// removes the file.
+func writeNew(_ path: String, _ data: Data) throws {
+  let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+  guard fd >= 0 else { throw POSIXError.current() }
+  do {
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    try handle.write(contentsOf: data)
+    try handle.synchronize()
+    try handle.close()
+  } catch {
+    unlink(path)
+    throw error
   }
 }
 
