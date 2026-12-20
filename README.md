@@ -118,4 +118,4 @@ pmset -g | grep SleepDisabled   # expect 0
 
 ## License
 
-MIT
+MITNC-1.0
